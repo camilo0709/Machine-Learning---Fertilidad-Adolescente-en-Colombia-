@@ -1,0 +1,1953 @@
+---
+title: 'Proyecto Final — Segundo Entregable: Machine Learning'
+jupyter: python3
+---
+
+```{python}
+%matplotlib inline
+```
+
+## Predicción de la Tasa de Fertilidad Adolescente en Colombia
+**Pregrado en Ciencia de Datos | Autor: Mujica Camilo | 2026**
+
+
+
+### Resumen
+Este notebook implementa un pipeline completo de Machine Learning para predecir la tasa de fertilidad adolescente en Colombia (nacimientos por cada 1.000 mujeres entre 15 y 18 años) usando datos históricos del Banco Mundial (1860–2023). Se aplican modelos benchmark, optimización avanzada de hiperparámetros (Grid Search, Random Search, Bayesiana con Optuna, Algoritmos Genéticos con DEAP), análisis riguroso de residuos, y comparación estadística entre modelos.
+### Modelo nuevo
+## Kernel Ridge Regression + ARIMAX
+
+El modelo **Kernel Ridge Regression (KRR)** combina la regresión Ridge con el *kernel trick*, lo que le permite modelar relaciones no lineales entre las variables predictoras y la variable objetivo. Esta característica resulta especialmente útil en problemas como la predicción de la tasa de fertilidad adolescente, donde los factores demográficos, socioeconómicos y temporales pueden interactuar de manera compleja.
+
+El modelo funciona minimizando el error cuadrático mientras aplica una penalización \(L_2\) sobre los coeficientes, lo que reduce el riesgo de sobreajuste. Posteriormente, mediante una función kernel (lineal en este caso) transforma implícitamente los datos a un espacio de mayor dimensión, donde es posible capturar patrones no lineales sin necesidad de crear nuevas variables manualmente.
+
+Entre sus principales ventajas se encuentran su capacidad para manejar multicolinealidad, su buen desempeño con conjuntos de datos pequeños y su flexibilidad para ajustarse a estructuras no lineales. Además, los hiperparámetros de regularización (`alpha`) y del kernel pueden optimizarse para lograr un equilibrio adecuado entre complejidad y capacidad predictiva.
+
+En este estudio, Kernel Ridge representa una alternativa robusta y flexible, capaz de aprovechar tanto la información histórica de la serie como las variables explicativas externas, ofreciendo un desempeño competitivo frente a modelos más complejos.
+
+Aunque el modelo no corresponde a un ARIMAX tradicional estimado mediante técnicas Box-Jenkins, incorpora rezagos de la variable objetivo, transformaciones temporales y variables exógenas, por lo que puede considerarse un modelo híbrido con estructura ARIMAX implementado mediante Kernel Ridge Regression.
+
+
+
+## Tabla de Contenidos
+1. [Carga de Librerías y Configuración](#1)
+2. [ETL: Extracción, Transformación y Carga](#2)
+3. [EDA Mejorado](#3)
+4. [Ingeniería de Variables (Feature Engineering)](#4)
+5. [Diseño del Pipeline y Estrategia de Validación](#5)
+6. [Optimización de Hiperparámetros](#6)
+7. [Optimización Computacional](#7)
+8. [Evaluación Rigurosa: Métricas y Análisis de Residuos](#8)
+9. [Comparación Estadística entre Modelos](#9)
+10. [Análisis de Importancia con LIME (XGBoost)](#10)
+11. [Proyección Final 2024–2033](#11)
+12. [Conclusiones](#12)
+
+
+
+## 1. Carga de Librerías y Configuración <a id='1'></a>
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 383}
+# ── Librerías base ────────────────────────────────────────────────────────────
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
+import seaborn as sns
+import warnings
+import time
+import timeit
+import random
+import copy
+warnings.filterwarnings('ignore')
+
+# ── Scikit-learn: preprocesamiento, modelos y validación ─────────────────────
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler, MinMaxScaler
+from sklearn.model_selection import (TimeSeriesSplit, cross_val_score,
+                                     GridSearchCV, RandomizedSearchCV)
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.linear_model import Ridge, Lasso, ElasticNet
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.svm import SVR
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.inspection import permutation_importance
+from sklearn.kernel_ridge import KernelRidge
+
+# ── XGBoost ───────────────────────────────────────────────────────────────────
+from xgboost import XGBRegressor
+
+# ── Optimización Bayesiana ────────────────────────────────────────────────────
+import optuna
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# ── Algoritmos Genéticos ──────────────────────────────────────────────────────
+from deap import base, creator, tools, algorithms
+
+# ── Estadística ───────────────────────────────────────────────────────────────
+from scipy import stats
+from scipy.stats import shapiro, normaltest, spearmanr
+from statsmodels.stats.diagnostic import het_white, acorr_ljungbox
+from statsmodels.tsa.stattools import adfuller, acf, pacf, bds
+from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+import statsmodels.api as sm
+
+# ── LIME ──────────────────────────────────────────────────────────────────────
+import lime
+import lime.lime_tabular
+
+# ── ARIMAX (AutoRegresivo Integrado de Media Móvil con exógenas) ─────────────
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+# ── Semilla global para reproducibilidad ─────────────────────────────────────
+SEED = 42
+np.random.seed(SEED)
+random.seed(SEED)
+
+# ── Configuración visual ──────────────────────────────────────────────────────
+sns.set_theme(style='whitegrid', palette='muted')
+plt.rcParams['figure.dpi'] = 110
+plt.rcParams['figure.figsize'] = (12, 5)
+COLORS = sns.color_palette('muted', 8)
+
+print('✓ Librerías cargadas correctamente')
+print(f'  Semilla global: {SEED}')
+```
+
+
+## 2. ETL: Extracción, Transformación y Carga <a id='2'></a>
+
+### 2.1 Justificación del enfoque multivariado
+
+El notebook base utilizó únicamente ARIMA univariado. En este entregable se adopta un enfoque de **regresión supervisada multivariada** con ingeniería de características temporales. La razón: los modelos de ML pueden capturar relaciones no lineales y patrones más complejos, lo que permite comparar múltiples familias de modelos y aplicar optimización de hiperparámetros rigurosa.
+
+**Estrategia**: A partir de la serie temporal de la tasa de fertilidad adolescente, se construyen *lag features* y *rolling features* como predictores, transformando el problema de series de tiempo en uno de regresión supervisada tabular.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 276}
+# ── 2.1 Carga del dataset original ───────────────────────────────────────────
+DATA_PATH = 'a6229004-b9bf-4015-9569-b0b826d6db87_Data.csv'
+
+df_raw = pd.read_csv(DATA_PATH)
+df_raw = df_raw.iloc[0:474, 0:69]  # Eliminar filas de metadatos
+print(f'Dataset cargado: {df_raw.shape[0]} indicadores × {df_raw.shape[1]} columnas')
+
+# ── 2.2 Transformación Wide → Long ───────────────────────────────────────────
+id_vars = ['Series Name', 'Series Code', 'Country Name', 'Country Code']
+year_cols = [col for col in df_raw.columns if col not in id_vars]
+
+df_long_all = pd.melt(df_raw, id_vars=id_vars, value_vars=year_cols,
+                      var_name='Year', value_name='Value')
+df_long_all['Year'] = df_long_all['Year'].str.extract(r'(\d{4})').astype(int)
+df_long_all['Value'] = df_long_all['Value'].replace('..', np.nan)
+df_long_all['Value'] = pd.to_numeric(df_long_all['Value'], errors='coerce')
+
+# ── 2.3 Filtrar variable objetivo ─────────────────────────────────────────────
+TARGET_CODE = 'SP.ADO.TFRT'
+df_target = (df_long_all[df_long_all['Series Code'] == TARGET_CODE]
+             .sort_values('Year')[['Year', 'Value']]
+             .rename(columns={'Year': 'year', 'Value': 'fert_rate'})
+             .dropna()
+             .reset_index(drop=True))
+
+# Eliminar 2024 (sin dato)
+df_target = df_target[df_target['year'] <= 2023].reset_index(drop=True)
+
+print(f'nVariable objetivo: Tasa de Fertilidad Adolescente')
+print(f'Período: {df_target["year"].min()} – {df_target["year"].max()}')
+print(f'Observaciones: {len(df_target)}')
+df_target.head()
+```
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+# ── 2.4 Selección técnica de covariables del Banco Mundial ───────────────────
+#
+# Criterio de selección: relevancia teórica (literatura demográfica),
+# disponibilidad de datos (cobertura ≥ 60% del período 1960-2023)
+# y baja correlación entre sí (evitar multicolinealidad severa).
+#
+# Variables seleccionadas y justificación:
+#  SP.POP.DPND.YG  → Razón dependencia joven: presión demográfica en hogares
+#  SP.URB.TOTL.IN.ZS → Urbanización: asociada con acceso a servicios y edu.
+#  SH.STA.MMRT     → Mortalidad materna: indica calidad sistema de salud
+#  SP.DYN.TFRT.IN  → Tasa de fecundidad total: variable demográfica correlacionada
+#  SP.POP.GROW     → Crecimiento poblacional: contexto demográfico
+#  SE.PRM.NENR.FE  → Matrícula primaria femenina: educación temprana mujeres
+
+COVARIATES = {
+    'SP.POP.DPND.YG':   'dep_ratio_young',
+    'SP.URB.TOTL.IN.ZS':'urban_pct',
+    'SH.STA.MMRT':      'maternal_mortality',
+    'SP.DYN.TFRT.IN':   'total_fertility',
+    'SP.POP.GROW':      'pop_growth',
+    'SE.PRM.NENR.FE':   'primary_enroll_female',
+}
+
+df_features = df_target.copy()
+
+for code, name in COVARIATES.items():
+    series = (df_long_all[df_long_all['Series Code'] == code]
+              .sort_values('Year')[['Year', 'Value']]
+              .rename(columns={'Year': 'year', 'Value': name}))
+    df_features = df_features.merge(series, on='year', how='left')
+
+# Reporte de cobertura por variable
+print('Cobertura de datos por variable (% observaciones no nulas):')
+for col in df_features.columns[1:]:
+    pct = df_features[col].notna().mean() * 100
+    print(f'  {col:<28}: {pct:.1f}%')
+```
+
+### Descripción de las variables explicativas
+
+- **SP.POP.DPND.YG — Razón de dependencia joven (% de la población en edad de trabajar):**  
+  Mide la cantidad de personas menores de 15 años en relación con la población de 15 a 64 años. Un valor alto indica una mayor presión demográfica sobre los hogares y la economía, ya que existe una mayor proporción de niños y adolescentes dependientes. Esta variable puede estar asociada con contextos donde predominan familias numerosas y, por tanto, con mayores tasas de fecundidad adolescente.
+
+- **SP.URB.TOTL.IN.ZS — Población urbana (% del total):**  
+  Representa el porcentaje de la población que reside en zonas urbanas. La urbanización suele relacionarse con un mayor acceso a educación, servicios de salud, planificación familiar, empleo y oportunidades económicas. En general, mayores niveles de urbanización tienden a asociarse con menores tasas de fecundidad adolescente.
+
+- **SH.STA.MMRT — Razón de mortalidad materna (muertes maternas por cada 100.000 nacidos vivos):**  
+  Refleja el número de mujeres que fallecen por causas relacionadas con el embarazo, el parto o el puerperio. Es un indicador clave de la calidad del sistema de salud, del acceso a atención obstétrica y de las condiciones de salud sexual y reproductiva. Valores elevados suelen asociarse con contextos de mayor vulnerabilidad y menor acceso a servicios de salud.
+
+- **SP.DYN.TFRT.IN — Tasa global de fecundidad (nacimientos por mujer):**  
+  Corresponde al número promedio de hijos que tendría una mujer durante su vida reproductiva si experimentara las tasas de fecundidad por edad vigentes en un año determinado. Es uno de los principales indicadores demográficos y suele presentar una fuerte relación con la fecundidad adolescente.
+
+- **SP.POP.GROW — Crecimiento de la población (% anual):**  
+  Mide la tasa de variación anual de la población total, considerando nacimientos, defunciones y migración neta. Proporciona una visión general de la dinámica demográfica del país y puede reflejar contextos de expansión poblacional asociados con mayores niveles de fecundidad.
+
+- **SE.PRM.NENR.FE — Tasa neta de matrícula femenina en educación primaria (%):**  
+  Indica el porcentaje de niñas en edad oficial de cursar educación primaria que están efectivamente matriculadas en este nivel. Es un indicador del acceso temprano de las mujeres a la educación, factor estrechamente relacionado con la reducción del embarazo adolescente, ya que mayores niveles educativos suelen retrasar la maternidad.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 397}
+# ── 2.5 Imputación de valores faltantes en covariables ───────────────────────
+# Estrategia: interpolación lineal para series temporales (respeta tendencia),
+# luego forward/backward fill para extremos.
+
+df_features = df_features.set_index('year')
+df_features = df_features.interpolate(method='linear', limit_direction='both')
+df_features = df_features.ffill().bfill()
+df_features = df_features.reset_index()
+
+print('Valores nulos tras imputación:')
+print(df_features.isna().sum())
+print(f'nDataset final: {df_features.shape}')
+df_features.head()
+```
+
+
+## 3. EDA
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+# ── 3.1 Estadísticas descriptivas completas ───────────────────────────────────
+desc = df_features['fert_rate'].describe()
+skewness = df_features['fert_rate'].skew()
+cv = (df_features['fert_rate'].std() / df_features['fert_rate'].mean()) * 100
+
+print('══════════════════════════════════════════════')
+print('  ESTADÍSTICAS DESCRIPTIVAS — VARIABLE OBJETIVO')
+print('══════════════════════════════════════════════')
+print(f'  N° observaciones  : {int(desc["count"])}')
+print(f'  Media             : {desc["mean"]:.4f}')
+print(f'  Mediana           : {desc["50%"]:.4f}')
+print(f'  Desv. estándar    : {desc["std"]:.4f}')
+print(f'  Coef. variación   : {cv:.2f}%')
+print(f'  Mínimo            : {desc["min"]:.4f}  ({df_features.loc[df_features["fert_rate"].idxmin(), "year"]})')
+print(f'  Máximo            : {desc["max"]:.4f}  ({df_features.loc[df_features["fert_rate"].idxmax(), "year"]})')
+print(f'  Rango             : {desc["max"] - desc["min"]:.4f}')
+print(f'  Q1 (25%)          : {desc["25%"]:.4f}')
+print(f'  Q3 (75%)          : {desc["75%"]:.4f}')
+print(f'  IQR               : {desc["75%"] - desc["25%"]:.4f}')
+print(f'  Asimetría         : {skewness:.4f}  → cola hacia {"valores altos" if skewness > 0 else "valores bajos"}')
+```
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 415}
+# ── 3.2 Serie temporal con tendencia y puntos de inflexión ───────────────────
+y = df_features['fert_rate'].values
+x = df_features['year'].values
+
+# Tendencia lineal
+z = np.polyfit(x, y, 1)
+p = np.poly1d(z)
+
+# Puntos de inflexión (cambio de signo en la segunda derivada)
+dy = np.diff(y)
+sign_change = np.where(np.diff(np.sign(dy)) != 0)[0] + 1
+change_df = df_features.iloc[sign_change].copy()
+# Filtrar cambios sostenidos (≥3 años)
+change_years = change_df['year'].values
+final_change_years = change_years.copy()
+for i in range(len(change_years) - 1):
+    if change_years[i] > (change_years[i + 1] - 3):
+        final_change_years = final_change_years[final_change_years != change_years[i]]
+change_df = change_df[change_df['year'].isin(final_change_years)]
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+
+# Serie con tendencia
+axes[0].plot(x, y, color='steelblue', lw=2, label='Histórico 1960–2023')
+axes[0].plot(x, p(x), '--', color='gray', lw=1.5,
+             label=f'Tendencia lineal ({z[0]:.2f}/año)')
+axes[0].scatter(change_df['year'], change_df['fert_rate'],
+                color='red', s=60, zorder=5, label='Puntos de inflexión')
+for _, row in change_df.iterrows():
+    axes[0].annotate(f"{int(row['year'])} ({row['fert_rate']:.1f})",
+                     xy=(row['year'], row['fert_rate']),
+                     xytext=(0, 10), textcoords='offset points',
+                     ha='center', fontsize=7.5, color='darkred')
+axes[0].set_title('Serie Temporal con Tendencia Lineal', fontweight='bold')
+axes[0].set_xlabel('Año'); axes[0].set_ylabel('Tasa (por 1.000 mujeres 15–19 años)')
+axes[0].legend(fontsize=9); axes[0].grid(alpha=0.4)
+
+# Distribución
+sns.histplot(y, bins=15, kde=True, ax=axes[1], color='steelblue')
+axes[1].axvline(y.mean(), color='red', ls='--', label=f'Media: {y.mean():.1f}')
+axes[1].axvline(np.median(y), color='orange', ls='--', label=f'Mediana: {np.median(y):.1f}')
+axes[1].set_title('Distribución del Indicador', fontweight='bold')
+axes[1].set_xlabel('Tasa de fertilidad adolescente')
+axes[1].legend()
+
+plt.suptitle('EDA — Fertilidad Adolescente Colombia (1960–2023)',
+             fontweight='bold', fontsize=13)
+plt.tight_layout()
+plt.show()
+print(f'Reducción total: {y.max() - y.min():.1f} puntos ({y.max():.1f} → {y.min():.1f})')
+print(f'Pendiente tendencia: {z[0]:.3f} puntos/año')
+```
+
+La tendencia general de la serie es lineal y disminuye aproximadamente en 0.56 puntos por año, podemos ver que hay ciertos puntos de inflexión marcados en rojo en donde la velocidad de cambio de la serie de tiempo cambió muy rápido. Por otro lado, en el histograma podemos ver como la moda, media y mediana están muy cerca, entorno del valor 90, la forma del histograma podría sugerir cierta similitud con una distribución normal, hará falta hacer más adelante una prueba estadística de normalidad.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 433}
+# ── 3.3 Análisis por décadas ──────────────────────────────────────────────────
+df_features['decade'] = (df_features['year'] // 10) * 10
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+sns.boxplot(data=df_features, x='decade', y='fert_rate', ax=axes[0], palette='Blues_d')
+axes[0].set_title('Distribución por Década', fontweight='bold')
+axes[0].set_xlabel('Década'); axes[0].set_ylabel('Tasa')
+axes[0].tick_params(axis='x', rotation=15)
+
+decade_mean = df_features.groupby('decade')['fert_rate'].mean()
+decade_change = decade_mean.diff().fillna(0)
+colors_bar = ['salmon' if c > 0 else 'steelblue' for c in decade_change]
+bars = axes[1].bar(decade_mean.index.astype(str), decade_mean.values, color=colors_bar)
+for bar, val in zip(bars, decade_mean.values):
+    axes[1].text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
+                 f'{val:.1f}', ha='center', fontsize=9)
+axes[1].set_title('Promedio por Década', fontweight='bold')
+axes[1].set_xlabel('Década'); axes[1].set_ylabel('Tasa promedio')
+axes[1].tick_params(axis='x', rotation=15)
+
+plt.suptitle('Análisis por Décadas', fontweight='bold')
+plt.tight_layout(); plt.show()
+```
+
+En este vistazo al comportamiento de la serie de tiempo agrupada por décadas se puede seguir viendo como la fertilidad adolescente tiende a la baja con una pequeña subida en los 90´s, también se puede apreciar como desde los 70´s a 90´s hay una baja variabilidad de la serie y que la media no cambia mucho, esto tiene bastante sentido, porque como vimos en la gráfica pasada, esos son años en donde la serie de tiempo no se movió tanto.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 593}
+# ── 3.4 Correlación entre covariables y variable objetivo ────────────────────
+feature_cols = ['fert_rate'] + list(COVARIATES.values())
+corr_matrix = df_features[feature_cols].corr()
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+
+mask = np.triu(np.ones_like(corr_matrix, dtype=bool))
+sns.heatmap(corr_matrix, annot=True, fmt='.2f', cmap='RdBu_r',
+            center=0, ax=axes[0], mask=mask, square=True,
+            cbar_kws={'shrink': 0.8})
+axes[0].set_title('Matriz de Correlación (Pearson)', fontweight='bold')
+axes[0].tick_params(axis='x', rotation=45)
+
+# Correlación con objetivo ordenada
+corr_target = corr_matrix['fert_rate'].drop('fert_rate').sort_values()
+colors_corr = ['salmon' if c > 0 else 'steelblue' for c in corr_target]
+axes[1].barh(corr_target.index, corr_target.values, color=colors_corr)
+axes[1].axvline(0, color='black', lw=0.8)
+axes[1].set_title('Correlación con Tasa de Fertilidad Adolescente', fontweight='bold')
+axes[1].set_xlabel('Coeficiente de Correlación de Pearson')
+for i, (val, name) in enumerate(zip(corr_target.values, corr_target.index)):
+    axes[1].text(val + 0.01 if val >= 0 else val - 0.01, i,
+                 f'{val:.2f}', va='center', fontsize=9,
+                 ha='left' if val >= 0 else 'right')
+
+plt.suptitle('Análisis de Correlación — Covariables vs Variable Objetivo',
+             fontweight='bold')
+plt.tight_layout(); plt.show()
+
+print('Interpretación:')
+print('  Variables con correlación fuerte (|r| > 0.7) con la tasa objetivo:')
+strong = corr_target[corr_target.abs() > 0.7]
+for name, val in strong.items():
+    direction = 'positiva' if val > 0 else 'negativa'
+    print(f'    {name}: r = {val:.3f} ({direction})')
+```
+
+En los gráficos se puede observar la fuerte ralación que tienen los indicadores como el porcentaje de habitantes en zonas urbans con la fertilidad adolescente, al igual como el ingreso de mujeres a la escuela primaria, en ambos casos son indicadores que están relacionados de forma inversa con el indicador objetivo.
+
+Por otro lado, indicadores como la dependencia de adelescentes en el hogar y la fertilidad total tienen fuertes efectos de forma directa en la fertilidad adolescente.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 551}
+# ── 3.5 Pruebas de normalidad y estacionariedad ───────────────────────────────
+serie = df_features['fert_rate'].values
+
+# Normalidad
+stat_sw, p_sw = shapiro(serie)
+stat_da, p_da = normaltest(serie)
+
+# Estacionariedad ADF
+adf_result = adfuller(serie)
+
+print('══════════════════════════════════════════════')
+print('  PRUEBAS ESTADÍSTICAS')
+print('══════════════════════════════════════════════')
+print('n  [Normalidad]')
+print(f'  Shapiro-Wilk  : W={stat_sw:.4f}, p={p_sw:.4f} → {"Normal" if p_sw > 0.05 else "No normal"} (α=0.05)')
+print(f'  D\'Agostino-K² : K={stat_da:.4f}, p={p_da:.4f} → {"Normal" if p_da > 0.05 else "No normal"} (α=0.05)')
+print('n  [Estacionariedad — Prueba ADF]')
+print(f'  Estadístico ADF : {adf_result[0]:.4f}')
+print(f'  p-valor         : {adf_result[1]:.4f}')
+for key, val in adf_result[4].items():
+    print(f'  VC {key}          : {val:.4f}')
+conclusion = 'ESTACIONARIA' if adf_result[1] < 0.05 else 'NO ESTACIONARIA'
+print(f'n  → La serie es {conclusion} (α=0.05)')
+if adf_result[1] >= 0.05:
+    print('  → Justifica el uso de lag features y diferencias como predictores')
+
+# Visualización Q-Q y ACF/PACF
+fig, axes = plt.subplots(1, 3, figsize=(16, 4))
+stats.probplot(serie, dist='norm', plot=axes[0])
+axes[0].set_title('Q-Q Plot de Normalidad')
+
+plot_acf(serie, lags=20, ax=axes[1], alpha=0.05, color='steelblue')
+axes[1].set_title('ACF — Serie Original')
+
+plot_pacf(serie, lags=20, ax=axes[2], alpha=0.05, color='steelblue')
+axes[2].set_title('PACF — Serie Original')
+
+plt.suptitle('Diagnóstico de la Serie Temporal', fontweight='bold')
+plt.tight_layout(); plt.show()
+```
+
+## Análisis del diagnóstico de la serie temporal
+
+La figura presenta tres herramientas fundamentales para evaluar las propiedades estadísticas de la serie temporal: el gráfico Q-Q de normalidad, la función de autocorrelación (ACF) y la función de autocorrelación parcial (PACF). En conjunto, estos gráficos permiten identificar la distribución de los datos, la presencia de dependencia temporal y una posible estructura autorregresiva.
+
+### 1. Q-Q Plot de Normalidad
+
+El gráfico Q-Q compara los cuantiles observados de la serie con los cuantiles teóricos de una distribución normal. Si los datos siguieran una distribución normal, los puntos se ubicarían aproximadamente sobre la línea roja de referencia.
+
+En este caso, los puntos muestran una desviación evidente de la línea recta, especialmente en los extremos inferior y superior. La forma en "S" sugiere que la distribución de la serie no es estrictamente normal y presenta colas más pesadas o una ligera asimetría. Esto indica que existen valores extremos o una distribución con mayor concentración en la zona central que la esperada bajo normalidad.
+
+No obstante, en la parte central del gráfico los puntos se alinean razonablemente bien, lo que sugiere que la desviación respecto a la normalidad no es severa en la mayor parte de los datos.
+
+### 2. ACF (Autocorrelation Function)
+
+La función de autocorrelación muestra el grado de relación entre la serie y sus rezagos.
+
+En la gráfica se observa:
+
+- Una autocorrelación muy alta en el rezago 1 (cercana a 0.9).
+- Una disminución gradual y sostenida de la autocorrelación a medida que aumenta el número de rezagos.
+- Valores significativamente positivos hasta aproximadamente el rezago 10 o 12.
+- Posteriormente, las autocorrelaciones se acercan a cero e incluso toman valores ligeramente negativos.
+
+Este patrón es característico de una serie con fuerte dependencia temporal y alta persistencia. La disminución lenta de la ACF sugiere que la serie no es completamente aleatoria y posiblemente contiene tendencia o una estructura autorregresiva.
+
+### 3. PACF (Partial Autocorrelation Function)
+
+La PACF muestra la correlación entre la serie y sus rezagos, eliminando el efecto de los rezagos intermedios.
+
+En este caso se observa:
+
+- Un pico altamente significativo en el rezago 1.
+- Todos los rezagos posteriores se encuentran dentro del intervalo de confianza.
+
+Este comportamiento es típico de un proceso autorregresivo de primer orden, AR(1), donde el valor actual depende principalmente del valor inmediatamente anterior.
+
+### Interpretación conjunta
+
+El análisis combinado de la ACF y la PACF indica que la serie presenta una estructura autorregresiva simple:
+
+- La ACF decrece gradualmente.
+- La PACF se corta abruptamente después del primer rezago.
+
+Este patrón es consistente con un modelo AR(1), es decir:
+
+$y_t = \phi_1 y_{t-1} + \varepsilon_t$
+
+
+donde:
+- $ y_t $ es el valor de la serie en el tiempo $ t $
+- $ \phi_1 $ es el coeficiente autorregresivo,
+- $ \varepsilon_t $ es un término de error aleatorio.
+
+### Conclusión
+
+El diagnóstico de la serie temporal permite concluir que:
+
+1. La distribución de los datos no es perfectamente normal, aunque la mayor parte de las observaciones se aproxima razonablemente a una distribución normal.
+2. Existe una fuerte autocorrelación positiva entre observaciones consecutivas.
+3. La estructura temporal es compatible con un proceso autorregresivo de primer orden (AR(1)).
+4. La serie muestra persistencia, por lo que los valores pasados contienen información relevante para predecir valores futuros.
+
+En consecuencia, un modelo AR(1) o modelos más generales que incorporen esta dependencia temporal (como ARIMA con componente autorregresiva) serían apropiados para modelar y pronosticar la serie de fecundidad adolescente.
+
+
+## 4. Ingeniería de Variables (Feature Engineering) <a id='4'></a>
+
+Justificación: La serie no es estacionaria (ADF no rechaza H₀). Para transformar el problema de series de tiempo en regresión tabular sin filtrar información del futuro, se construyen :
+- Lag features (rezagos): capturen dinámica autorregresiva
+- Rolling features (medias/desviaciones móviles): capturen tendencia local
+- Primera diferencia: transforma la serie a estacionaria
+- Variable temporal: año centrado (como tendencia secular)
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+df_ml = df_features.copy()
+
+# ── Lag features (rezagos 1 a 5) ─────────────────────────────────────────────
+for lag in range(1, 6):
+    df_ml[f'lag_{lag}'] = df_ml['fert_rate'].shift(lag)
+
+# ── Rolling features (ventana 3 y 5 años) ────────────────────────────────────
+df_ml['rolling_mean_3'] = df_ml['fert_rate'].shift(1).rolling(3).mean()
+df_ml['rolling_std_3']  = df_ml['fert_rate'].shift(1).rolling(3).std()
+df_ml['rolling_mean_5'] = df_ml['fert_rate'].shift(1).rolling(5).mean()
+
+# ── Primera diferencia (como predictor) ──────────────────────────────────────
+df_ml['diff_1'] = df_ml['fert_rate'].diff(1).shift(1)
+
+# ── Tendencia secular centrada ────────────────────────────────────────────────
+year_mean = df_ml['year'].mean()
+df_ml['year_centered'] = df_ml['year'] - year_mean
+
+# ── Eliminar filas con NaN (creadas por lags y rolling) ─────────────────────
+df_ml = df_ml.dropna().reset_index(drop=True)
+
+print(f'Dataset con features: {df_ml.shape}')
+print(f'Período efectivo: {df_ml["year"].min()} – {df_ml["year"].max()}')
+print(f'nFeatures disponibles:')
+feat_cols = [c for c in df_ml.columns if c not in ['year', 'fert_rate', 'decade']]
+for c in feat_cols:
+    print(f'  {c}')
+print(f'nTotal: {len(feat_cols)} features')
+```
+
+
+## 5. Diseño del Pipeline y Estrategia de Validación <a id='5'></a>
+
+### 5.1 Estrategia de validación: TimeSeriesSplit
+
+**Justificación**: Al tratarse de datos temporales, el uso de K-Fold estándar introduciría **data leakage** (el modelo vería datos futuros en el entrenamiento). `TimeSeriesSplit` respeta el orden temporal: cada fold de validación usa únicamente datos posteriores al conjunto de entrenamiento. Se usa `n_splits=5` para balancear estabilidad y tamaño de folds.
+
+### 5.2 Prevención de data leakage
+
+El `StandardScaler` **siempre** se ajusta (`fit`) solo sobre los datos de entrenamiento de cada fold y luego se aplica (`transform`) sobre validación/test — nunca al revés. Esto se garantiza encapsulando scaler + modelo dentro de un `sklearn.Pipeline`.
+
+### 5.3 Partición train/test
+
+Se reservan los **últimos 10 años** (2014–2023) como conjunto de prueba final (hold-out), simulando predicción hacia el futuro.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 332}
+# ── 5.1 Definir features y target ────────────────────────────────────────────
+FEATURE_COLS = [c for c in df_ml.columns
+                if c not in ['year', 'fert_rate', 'decade']]
+TARGET_COL = 'fert_rate'
+
+X = df_ml[FEATURE_COLS].values
+y = df_ml[TARGET_COL].values
+years_ml = df_ml['year'].values
+
+# ── 5.2 Split temporal train/test (últimos 10 años = test) ───────────────────
+TEST_SIZE = 10
+X_train, X_test = X[:-TEST_SIZE], X[-TEST_SIZE:]
+y_train, y_test = y[:-TEST_SIZE], y[-TEST_SIZE:]
+years_train = years_ml[:-TEST_SIZE]
+years_test  = years_ml[-TEST_SIZE:]
+
+print(f'Entrenamiento : {years_train[0]}–{years_train[-1]}  ({len(X_train)} obs.)')
+print(f'Prueba (test) : {years_test[0]}–{years_test[-1]}  ({len(X_test)} obs.)')
+
+# ── 5.3 Esquema de validación cruzada temporal ───────────────────────────────
+tscv = TimeSeriesSplit(n_splits=5)
+
+# Visualizar los folds
+fig, ax = plt.subplots(figsize=(12, 3))
+for fold, (tr_idx, val_idx) in enumerate(tscv.split(X_train)):
+    ax.barh(fold, len(tr_idx), left=0, color='steelblue', alpha=0.7, label='Train' if fold==0 else '')
+    ax.barh(fold, len(val_idx), left=len(tr_idx), color='salmon', alpha=0.9, label='Validación' if fold==0 else '')
+ax.set_xlabel('Número de observaciones'); ax.set_ylabel('Fold')
+ax.set_title('Estructura de TimeSeriesSplit (5 folds) — Solo sobre datos de entrenamiento',
+             fontweight='bold')
+ax.legend()
+plt.tight_layout(); plt.show()
+```
+
+Las zonas en azul con las observaciones en azul usadas para el conjunto de entrenamiento (train) y después vienen las zonas rojas, las de validación, los conjuntos se toman con esta forma para evitar data leakage en el contexto de la serie de tiempo.
+
+
+## 6. Optimización de Hiperparámetros <a id='7'></a>
+
+ Para cada método se garantiza ausencia de data leakage encapsulando el preprocesamiento dentro del proceso de validación.
+
+```{python}
+# ── Función auxiliar de evaluación (usada en Optuna y DEAP) ───────────────
+def evaluate_pipeline(pipe, X_tr, y_tr, cv):
+    """Evalúa un pipeline con CV temporal. Retorna RMSE medio."""
+    scores = np.sqrt(-cross_val_score(pipe, X_tr, y_tr,
+                                       cv=cv,
+                                       scoring='neg_mean_squared_error',
+                                       n_jobs=1))
+    return scores.mean()
+
+opt_results = {}  # Almacenar resultados de todos los métodos
+```
+
+### 6.1 Grid Search
+
+**Justificación**: Búsqueda exhaustiva en una grilla discreta. Garantiza encontrar el óptimo dentro del espacio definido, pero escala exponencialmente con el número de hiperparámetros. Apropiado para modelos con pocos hiperparámetros (Ridge, Lasso) y como referencia de rendimiento para métodos más eficientes.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+# ── 6.1 Grid Search — TODOS los modelos ──────────────────────────────────────
+# Espacio de búsqueda en escala logarítmica donde corresponde.
+from scipy.stats import randint, loguniform
+
+param_grid_ridge = {'model__alpha': np.logspace(-3, 3, 13)}
+param_grid_lasso = {'model__alpha': np.logspace(-3, 2, 11)}
+param_grid_knn   = {'model__n_neighbors': list(range(2, 16, 2)),
+                    'model__weights': ['uniform', 'distance'],
+                    'model__p': [1, 2]}
+param_grid_dt    = {'model__max_depth': [None, 3, 5, 8, 12],
+                    'model__min_samples_split': [2, 5, 10],
+                    'model__min_samples_leaf': [1, 2, 4]}
+param_grid_rf    = {'model__n_estimators': [50, 100, 200],
+                    'model__max_depth': [None, 5, 8],
+                    'model__min_samples_split': [2, 5],
+                    'model__max_features': ['sqrt', 'log2']}
+param_grid_xgb   = {'model__n_estimators': [50, 100, 200],
+                    'model__max_depth': [2, 4, 6],
+                    'model__learning_rate': [0.01, 0.05, 0.1, 0.2]}
+param_grid_svr   = {'model__C': [0.1, 1, 10, 100],
+                    'model__epsilon': [0.01, 0.1, 0.5],
+                    'model__kernel': ['rbf', 'linear']}
+param_grid_krr_arimax = {'model__alpha': np.logspace(-3, 3, 13),
+                         'model__kernel': ['linear', 'rbf'],
+                         'model__gamma': np.logspace(-3, 3, 13)}
+
+grid_configs = [
+    ('Ridge_GS',  Pipeline([('scaler', StandardScaler()), ('model', Ridge())]),param_grid_ridge),
+    ('Lasso_GS',  Pipeline([('scaler', StandardScaler()), ('model', Lasso())]),param_grid_lasso),
+    ('KNN_GS',    Pipeline([('scaler', StandardScaler()), ('model', KNeighborsRegressor())]), param_grid_knn),
+    ('DecTree_GS',Pipeline([('scaler', StandardScaler()), ('model', DecisionTreeRegressor(random_state=SEED))]), param_grid_dt),
+    ('RandomForest_GS',     Pipeline([('scaler', StandardScaler()), ('model', RandomForestRegressor(random_state=SEED, n_jobs=1))]), param_grid_rf),
+    ('XGBoost_GS',    Pipeline([('scaler', StandardScaler()), ('model', XGBRegressor(random_state=SEED, verbosity=0, n_jobs=1))]), param_grid_xgb),
+    ('SVR_GS',    Pipeline([('scaler', StandardScaler()), ('model', SVR())]),param_grid_svr),
+    ('KernelRidge_ARIMAX_GS',Pipeline([('scaler', StandardScaler()),('model', KernelRidge())]),param_grid_krr_arimax),
+]
+
+for name, pipe, param_grid in grid_configs:
+    t0 = time.time()
+    gs = GridSearchCV(pipe, param_grid, cv=tscv,
+                      scoring='neg_mean_squared_error',
+                      n_jobs=1, refit=True)
+    gs.fit(X_train, y_train)
+    elapsed = time.time() - t0
+
+    y_pred = gs.best_estimator_.predict(X_test)
+    test_rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+    test_mae  = mean_absolute_error(y_test, y_pred)
+    test_r2   = r2_score(y_test, y_pred)
+    n_evals   = len(gs.cv_results_['mean_test_score'])
+
+    opt_results[name] = {
+        'method': 'Grid Search',
+        'model': name.replace('_GS',''),
+        'best_params': gs.best_params_,
+        'best_cv_rmse': np.sqrt(-gs.best_score_),
+        'test_rmse': test_rmse, 'test_mae': test_mae, 'test_r2': test_r2,
+        'time_s': elapsed, 'n_evals': n_evals, 'y_pred': y_pred,
+        'estimator': gs.best_estimator_
+    }
+    print(f'  {name:<13} → CV RMSE={np.sqrt(-gs.best_score_):.4f}  '
+          f'Test RMSE={test_rmse:.4f}  Eval={n_evals}  t={elapsed:.2f}s')
+    print(f'               Params: {gs.best_params_}')
+```
+
+### 6.2 Random Search
+
+**Justificación**: Muestrea aleatoriamente el espacio de hiperparámetros. Para un mismo presupuesto de evaluaciones, explora mejor espacios continuos y de alta dimensión que Grid Search (Bergstra & Bengio, 2012). Se usa para RandomForest y XGBoost donde el espacio es más grande.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+# ── 6.2 Random Search — TODOS los modelos ────────────────────────────────────
+from scipy.stats import randint, loguniform
+
+param_dist_ridge = {'model__alpha': loguniform(1e-3, 1e3)}
+param_dist_lasso = {'model__alpha': loguniform(1e-3, 1e2)}
+param_dist_knn   = {'model__n_neighbors': randint(2, 20),
+                    'model__weights': ['uniform', 'distance'],
+                    'model__p': [1, 2]}
+param_dist_dt    = {'model__max_depth': [None, 3, 5, 8, 12, 15],
+                    'model__min_samples_split': randint(2, 15),
+                    'model__min_samples_leaf': randint(1, 8)}
+param_dist_rf    = {'model__n_estimators': randint(50, 400),
+                    'model__max_depth': [None, 3, 5, 8, 12],
+                    'model__min_samples_split': randint(2, 12),
+                    'model__min_samples_leaf': randint(1, 8),
+                    'model__max_features': ['sqrt', 'log2', 0.5, 0.7]}
+param_dist_xgb   = {'model__n_estimators': randint(50, 400),
+                    'model__max_depth': randint(2, 8),
+                    'model__learning_rate': loguniform(0.01, 0.3),
+                    'model__subsample': [0.6, 0.7, 0.8, 0.9, 1.0],
+                    'model__colsample_bytree': [0.5, 0.7, 0.8, 1.0],
+                    'model__reg_alpha': loguniform(1e-4, 1.0),
+                    'model__reg_lambda': loguniform(1e-4, 10.0)}
+param_dist_svr   = {'model__C': loguniform(0.01, 100),
+                    'model__epsilon': loguniform(0.001, 1.0),
+                    'model__gamma': ['scale', 'auto'],
+                    'model__kernel': ['rbf', 'linear']}
+param_dist_krr_arimax = {'model__alpha': loguniform(1e-3, 1e3),
+                         'model__kernel': ['linear', 'rbf'],
+                         'model__gamma': loguniform(1e-3, 1e3)}
+rs_configs = [
+    ('Ridge_RS',  Pipeline([('scaler', StandardScaler()), ('model', Ridge())]),param_dist_ridge, 30),
+    ('Lasso_RS',  Pipeline([('scaler', StandardScaler()), ('model', Lasso())]),param_dist_lasso, 30),
+    ('KNN_RS',    Pipeline([('scaler', StandardScaler()), ('model', KNeighborsRegressor())]), param_dist_knn, 30),
+    ('DecTree_RS',Pipeline([('scaler', StandardScaler()), ('model', DecisionTreeRegressor(random_state=SEED))]), param_dist_dt, 30),
+    ('RandomForest_RS',     Pipeline([('scaler', StandardScaler()), ('model', RandomForestRegressor(random_state=SEED, n_jobs=1))]), param_dist_rf, 50),
+    ('XGBoost_RS',    Pipeline([('scaler', StandardScaler()), ('model', XGBRegressor(random_state=SEED, verbosity=0, n_jobs=1))]), param_dist_xgb, 50),
+    ('SVR_RS',    Pipeline([('scaler', StandardScaler()), ('model', SVR())]),param_dist_svr, 40),
+    ('KernelRidge_ARIMAX_RS',Pipeline([('scaler', StandardScaler()),('model', KernelRidge())]),param_grid_krr_arimax, 30),
+]
+
+for name, pipe, param_dist, n_iter in rs_configs:
+    t0 = time.time()
+    rs = RandomizedSearchCV(pipe, param_dist, n_iter=n_iter, cv=tscv,
+                            scoring='neg_mean_squared_error',
+                            n_jobs=1, random_state=SEED, refit=True)
+    rs.fit(X_train, y_train)
+    elapsed = time.time() - t0
+
+    y_pred    = rs.best_estimator_.predict(X_test)
+    test_rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+    test_mae  = mean_absolute_error(y_test, y_pred)
+    test_r2   = r2_score(y_test, y_pred)
+
+    opt_results[name] = {
+        'method': 'Random Search',
+        'model': name.replace('_RS',''),
+        'best_params': rs.best_params_,
+        'best_cv_rmse': np.sqrt(-rs.best_score_),
+        'test_rmse': test_rmse, 'test_mae': test_mae, 'test_r2': test_r2,
+        'time_s': elapsed, 'n_evals': n_iter, 'y_pred': y_pred,
+        'estimator': rs.best_estimator_
+    }
+    print(f'  {name:<12} → CV RMSE={np.sqrt(-rs.best_score_):.4f}  '
+          f'Test RMSE={test_rmse:.4f}  t={elapsed:.2f}s')
+```
+
+### 6.3 Optimización Bayesiana (Optuna)
+
+**Justificación**: Construye un modelo probabilístico (surrogate) del espacio de hiperparámetros (TPE: Tree-structured Parzen Estimator) para dirigir la búsqueda hacia regiones prometedoras. Es más eficiente que Random Search al explotar la historia de evaluaciones. **Importante**: el pipeline completo (scaler + modelo) se define dentro de cada llamada a la función objetivo, garantizando que el scaler se ajuste únicamente sobre los datos de entrenamiento de cada fold.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/}
+# ── 6.3 Optimización Bayesiana con Optuna — TODOS los modelos ────────────────
+N_TRIALS_BAYES = 60
+
+# ── Ridge ────────────────────────────────────────────────────────────────────
+def objective_ridge(trial):
+    alpha = trial.suggest_float('alpha', 1e-3, 1e3, log=False)
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', Ridge(alpha=alpha))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_ridge = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_ridge.optimize(objective_ridge, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_ridge = time.time() - t0
+best_ridge_b = Pipeline([('scaler', StandardScaler()), ('model', Ridge(**study_ridge.best_params))])
+best_ridge_b.fit(X_train, y_train)
+y_pred_ridge_b = best_ridge_b.predict(X_test)
+rmse_ridge_b = np.sqrt(mean_squared_error(y_test, y_pred_ridge_b))
+opt_results['Ridge_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'Ridge',
+    'best_params': study_ridge.best_params, 'best_cv_rmse': study_ridge.best_value,
+    'test_rmse': rmse_ridge_b, 'test_mae': mean_absolute_error(y_test, y_pred_ridge_b),
+    'test_r2': r2_score(y_test, y_pred_ridge_b),
+    'time_s': elapsed_ridge, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_ridge_b, 'estimator': best_ridge_b, 'study': study_ridge}
+print(f'Ridge Bayes      → CV RMSE={study_ridge.best_value:.4f}  Test RMSE={rmse_ridge_b:.4f}  t={elapsed_ridge:.2f}s')
+
+# ── Lasso ─────────────────────────────────────────────────────────────────────
+def objective_lasso(trial):
+    alpha = trial.suggest_float('alpha', 1e-3, 1e2, log=False)
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', Lasso(alpha=alpha, random_state=SEED))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_lasso = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_lasso.optimize(objective_lasso, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_lasso = time.time() - t0
+best_lasso_b = Pipeline([('scaler', StandardScaler()), ('model', Lasso(**study_lasso.best_params, random_state=SEED))])
+best_lasso_b.fit(X_train, y_train)
+y_pred_lasso_b = best_lasso_b.predict(X_test)
+rmse_lasso_b = np.sqrt(mean_squared_error(y_test, y_pred_lasso_b))
+opt_results['Lasso_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'Lasso',
+    'best_params': study_lasso.best_params, 'best_cv_rmse': study_lasso.best_value,
+    'test_rmse': rmse_lasso_b, 'test_mae': mean_absolute_error(y_test, y_pred_lasso_b),
+    'test_r2': r2_score(y_test, y_pred_lasso_b),
+    'time_s': elapsed_lasso, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_lasso_b, 'estimator': best_lasso_b, 'study': study_lasso}
+print(f'Lasso Bayes      → CV RMSE={study_lasso.best_value:.4f}  Test RMSE={rmse_lasso_b:.4f}  t={elapsed_lasso:.2f}s')
+
+# ── KNN ───────────────────────────────────────────────────────────────────────
+min_train_size = min(len(train_idx) for train_idx, _ in tscv.split(X_train))
+def objective_knn(trial):
+    params = {
+        'n_neighbors': trial.suggest_int('n_neighbors', 2, min(20, min_train_size - 1)),
+        'weights': trial.suggest_categorical('weights', ['uniform', 'distance']),
+        'p': trial.suggest_categorical('p', [1, 2]),
+    }
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', KNeighborsRegressor(**params))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_knn = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_knn.optimize(objective_knn, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_knn = time.time() - t0
+best_knn_b = Pipeline([('scaler', StandardScaler()), ('model', KNeighborsRegressor(**study_knn.best_params))])
+best_knn_b.fit(X_train, y_train)
+y_pred_knn_b = best_knn_b.predict(X_test)
+rmse_knn_b = np.sqrt(mean_squared_error(y_test, y_pred_knn_b))
+opt_results['KNN_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'KNN',
+    'best_params': study_knn.best_params, 'best_cv_rmse': study_knn.best_value,
+    'test_rmse': rmse_knn_b, 'test_mae': mean_absolute_error(y_test, y_pred_knn_b),
+    'test_r2': r2_score(y_test, y_pred_knn_b),
+    'time_s': elapsed_knn, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_knn_b, 'estimator': best_knn_b, 'study': study_knn}
+print(f'KNN Bayes        → CV RMSE={study_knn.best_value:.4f}  Test RMSE={rmse_knn_b:.4f}  t={elapsed_knn:.2f}s')
+
+# ── DecisionTree ──────────────────────────────────────────────────────────────
+def objective_dt(trial):
+    params = {
+        'max_depth': trial.suggest_categorical('max_depth', [None, 3, 5, 8, 12]),
+        'min_samples_split': trial.suggest_int('min_samples_split', 2, 15),
+        'min_samples_leaf': trial.suggest_int('min_samples_leaf', 1, 8),
+    }
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', DecisionTreeRegressor(**params, random_state=SEED))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_dt = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_dt.optimize(objective_dt, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_dt = time.time() - t0
+best_dt_b = Pipeline([('scaler', StandardScaler()), ('model', DecisionTreeRegressor(**study_dt.best_params, random_state=SEED))])
+best_dt_b.fit(X_train, y_train)
+y_pred_dt_b = best_dt_b.predict(X_test)
+rmse_dt_b = np.sqrt(mean_squared_error(y_test, y_pred_dt_b))
+opt_results['DecTree_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'DecTree',
+    'best_params': study_dt.best_params, 'best_cv_rmse': study_dt.best_value,
+    'test_rmse': rmse_dt_b, 'test_mae': mean_absolute_error(y_test, y_pred_dt_b),
+    'test_r2': r2_score(y_test, y_pred_dt_b),
+    'time_s': elapsed_dt, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_dt_b, 'estimator': best_dt_b, 'study': study_dt}
+print(f'DecTree Bayes    → CV RMSE={study_dt.best_value:.4f}  Test RMSE={rmse_dt_b:.4f}  t={elapsed_dt:.2f}s')
+
+# ── RandomForest ──────────────────────────────────────────────────────────────
+def objective_rf(trial):
+    params = {
+        'n_estimators':      trial.suggest_int('n_estimators', 50, 400),
+        'max_depth':         trial.suggest_categorical('max_depth', [None, 3, 5, 8, 12]),
+        'min_samples_split': trial.suggest_int('min_samples_split', 2, 12),
+        'min_samples_leaf':  trial.suggest_int('min_samples_leaf', 1, 8),
+        'max_features':      trial.suggest_categorical('max_features', ['sqrt', 'log2']),
+    }
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', RandomForestRegressor(**params, random_state=SEED, n_jobs=1))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_rf = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_rf.optimize(objective_rf, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_rf = time.time() - t0
+best_rf_bayes = Pipeline([('scaler', StandardScaler()), ('model', RandomForestRegressor(**study_rf.best_params, random_state=SEED, n_jobs=1))])
+best_rf_bayes.fit(X_train, y_train)
+y_pred_rf_b = best_rf_bayes.predict(X_test)
+rmse_rf_b = np.sqrt(mean_squared_error(y_test, y_pred_rf_b))
+opt_results['RandomForest_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'RandomForest',
+    'best_params': study_rf.best_params, 'best_cv_rmse': study_rf.best_value,
+    'test_rmse': rmse_rf_b, 'test_mae': mean_absolute_error(y_test, y_pred_rf_b),
+    'test_r2': r2_score(y_test, y_pred_rf_b),
+    'time_s': elapsed_rf, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_rf_b, 'estimator': best_rf_bayes, 'study': study_rf}
+print(f'RandomForest Bayes → CV RMSE={study_rf.best_value:.4f}  Test RMSE={rmse_rf_b:.4f}  t={elapsed_rf:.2f}s')
+
+# ── XGBoost ───────────────────────────────────────────────────────────────────
+def objective_xgb(trial):
+    params = {
+        'n_estimators':     trial.suggest_int('n_estimators', 50, 400),
+        'max_depth':        trial.suggest_int('max_depth', 2, 8),
+        'learning_rate':    trial.suggest_float('learning_rate', 0.01, 0.3, log=False),
+        'subsample':        trial.suggest_float('subsample', 0.5, 1.0),
+        'colsample_bytree': trial.suggest_float('colsample_bytree', 0.5, 1.0),
+        'reg_alpha':        trial.suggest_float('reg_alpha', 1e-4, 1.0, log=False),
+        'reg_lambda':       trial.suggest_float('reg_lambda', 1e-4, 10.0, log=False),
+    }
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', XGBRegressor(**params, random_state=SEED, verbosity=0, n_jobs=1))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_xgb = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_xgb.optimize(objective_xgb, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_xgb = time.time() - t0
+best_xgb_bayes = Pipeline([('scaler', StandardScaler()), ('model', XGBRegressor(**study_xgb.best_params, random_state=SEED, verbosity=0, n_jobs=1))])
+best_xgb_bayes.fit(X_train, y_train)
+y_pred_xgb_b = best_xgb_bayes.predict(X_test)
+rmse_xgb_b = np.sqrt(mean_squared_error(y_test, y_pred_xgb_b))
+opt_results['XGBoost_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'XGBoost',
+    'best_params': study_xgb.best_params, 'best_cv_rmse': study_xgb.best_value,
+    'test_rmse': rmse_xgb_b, 'test_mae': mean_absolute_error(y_test, y_pred_xgb_b),
+    'test_r2': r2_score(y_test, y_pred_xgb_b),
+    'time_s': elapsed_xgb, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_xgb_b, 'estimator': best_xgb_bayes, 'study': study_xgb}
+print(f'XGBoost Bayes    → CV RMSE={study_xgb.best_value:.4f}  Test RMSE={rmse_xgb_b:.4f}  t={elapsed_xgb:.2f}s')
+
+# ── SVR ───────────────────────────────────────────────────────────────────────
+def objective_svr(trial):
+    params = {
+        'C':       trial.suggest_float('C', 0.01, 100, log=False),
+        'epsilon': trial.suggest_float('epsilon', 0.001, 1.0, log=False),
+        'kernel':  trial.suggest_categorical('kernel', ['rbf', 'linear']),
+        'gamma':   trial.suggest_categorical('gamma', ['scale', 'auto']),
+    }
+    pipe = Pipeline([('scaler', StandardScaler()), ('model', SVR(**params))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_svr = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_svr.optimize(objective_svr, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_svr = time.time() - t0
+best_svr_b = Pipeline([('scaler', StandardScaler()), ('model', SVR(**study_svr.best_params))])
+best_svr_b.fit(X_train, y_train)
+y_pred_svr_b = best_svr_b.predict(X_test)
+rmse_svr_b = np.sqrt(mean_squared_error(y_test, y_pred_svr_b))
+opt_results['SVR_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'SVR',
+    'best_params': study_svr.best_params, 'best_cv_rmse': study_svr.best_value,
+    'test_rmse': rmse_svr_b, 'test_mae': mean_absolute_error(y_test, y_pred_svr_b),
+    'test_r2': r2_score(y_test, y_pred_svr_b),
+    'time_s': elapsed_svr, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_svr_b, 'estimator': best_svr_b, 'study': study_svr}
+print(f'SVR Bayes        → CV RMSE={study_svr.best_value:.4f}  Test RMSE={rmse_svr_b:.4f}  t={elapsed_svr:.2f}s')
+
+# ── Kernel Ridge Arima ────────────────────────────────────────────────────────────────────
+def objective_krr(trial):
+    kernel = trial.suggest_categorical('kernel', ['rbf', 'laplacian', 'poly'])
+    alpha = trial.suggest_float('alpha', 1e-3, 1e3, log=True)
+    gamma = trial.suggest_float('gamma', 1e-4, 1e1, log=True)
+    params = {'alpha': alpha,'kernel': kernel,'gamma': gamma}
+    if kernel == 'poly':
+        params['degree'] = trial.suggest_int('degree', 2, 5)
+    pipe = Pipeline([ ('scaler', StandardScaler()), ('model', KernelRidge(**params))])
+    return evaluate_pipeline(pipe, X_train, y_train, tscv)
+
+t0 = time.time()
+study_krr = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=SEED))
+study_krr.optimize(objective_krr, n_trials=N_TRIALS_BAYES, show_progress_bar=False)
+elapsed_krr = time.time() - t0
+best_krr = Pipeline([('scaler', StandardScaler()), ('model', KernelRidge(**study_krr.best_params))])
+best_krr.fit(X_train, y_train)
+y_pred_krr = best_krr.predict(X_test)
+rmse_krr = np.sqrt(mean_squared_error(y_test, y_pred_krr))
+opt_results['KernelRidge_ARIMAX_Bayes'] = {
+    'method': 'Bayesian (Optuna)', 'model': 'KernelRidge_ARIMAX',
+    'best_params': study_krr.best_params, 'best_cv_rmse': study_krr.best_value,
+    'test_rmse': rmse_krr, 'test_mae': mean_absolute_error(y_test, y_pred_krr),
+    'test_r2': r2_score(y_test, y_pred_krr),
+    'time_s': elapsed_krr, 'n_evals': N_TRIALS_BAYES,
+    'y_pred': y_pred_krr, 'estimator': best_krr, 'study': study_krr}
+print(f'Kernel Ridge ARIMAX      → CV RMSE={study_krr.best_value:.4f}  Test RMSE={rmse_krr:.4f}  t={elapsed_krr:.2f}s')
+
+```
+
+### 6.4 Algoritmos Genéticos (DEAP)
+
+**Justificación**: Metaheurística evolutiva que mantiene una población de soluciones y las mejora mediante selección, cruzamiento y mutación. Puede escapar de óptimos locales y explorar espacios no convexos. **Prevención de data leakage**: cada evaluación de individuo construye un pipeline completo (scaler + modelo) y lo evalúa con TimeSeriesSplit, garantizando que el scaler se ajuste solo sobre datos de entrenamiento de cada fold.
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 426}
+# ── 6.4 Algoritmos Genéticos con DEAP — TODOS los modelos ───────────────────
+# Cada modelo tiene su propio espacio de búsqueda con codificación real.
+# El pipeline completo (scaler+modelo) se evalúa con TimeSeriesSplit en cada
+# individuo, garantizando ausencia de data leakage.
+
+import copy as _copy
+
+if 'FitnessMin' in creator.__dict__: del creator.FitnessMin
+if 'Individual' in creator.__dict__: del creator.Individual
+creator.create('FitnessMin', base.Fitness, weights=(-1.0,))
+creator.create('Individual', list, fitness=creator.FitnessMin)
+
+POP_SIZE = 20
+N_GEN    = 20
+CXPB     = 0.6
+MUTPB    = 0.4
+
+def run_ga(model_name, n_genes, bounds, decode_fn, build_pipe_fn):
+    """Ejecuta un AG genérico para cualquier modelo."""
+    # Registrar en toolbox (limpio para cada modelo)
+    tb = base.Toolbox()
+    tb.register('individual',lambda: creator.Individual([random.uniform(b[0], b[1]) for b in bounds]))
+    tb.register('population', tools.initRepeat, list, tb.individual)
+
+    def _eval(ind):
+        try:
+            pipe = build_pipe_fn(decode_fn(ind))
+            return (evaluate_pipeline(pipe, X_train, y_train, tscv),)
+        except Exception:
+            return (9999.0,)
+
+    def _mutate(ind, sigma=0.15, indpb=0.3):
+        for i in range(len(ind)):
+            if random.random() < indpb:
+                ind[i] += random.gauss(0, sigma * (bounds[i][1] - bounds[i][0]))
+                ind[i] = float(np.clip(ind[i], bounds[i][0], bounds[i][1]))
+        return (ind,)
+
+    tb.register('evaluate', _eval)
+    tb.register('mate', tools.cxBlend, alpha=0.3)
+    tb.register('mutate', _mutate)
+    tb.register('select', tools.selTournament, tournsize=3)
+
+    random.seed(SEED); np.random.seed(SEED)
+    pop = tb.population(n=POP_SIZE)
+    hof = tools.HallOfFame(1)
+    stats = tools.Statistics(lambda ind: ind.fitness.values)
+    stats.register('min', np.min); stats.register('mean', np.mean); stats.register('std', np.std)
+
+    t0 = time.time()
+    pop_f, logbook = algorithms.eaSimple(pop, tb, cxpb=CXPB, mutpb=MUTPB, ngen=N_GEN,
+                                          stats=stats, halloffame=hof, verbose=False)
+    elapsed = time.time() - t0
+
+    best_ind = hof[0]
+    best_params = decode_fn(best_ind)
+    best_pipe = build_pipe_fn(best_params)
+    best_pipe.fit(X_train, y_train)
+    y_pred = best_pipe.predict(X_test)
+    rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+    return best_params, best_ind.fitness.values[0], rmse, mean_absolute_error(y_test, y_pred), r2_score(y_test, y_pred), elapsed, y_pred, best_pipe, logbook
+
+# ── Ridge GA ─────────────────────────────────────────────────────────────────
+bounds_ridge = [(1e-3, 1e3)]
+def decode_ridge(ind): return {'alpha': float(np.clip(ind[0], 1e-3, 1e3))}
+def build_ridge(p): return Pipeline([('scaler', StandardScaler()), ('model', Ridge(**p))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb = run_ga('Ridge', 1, bounds_ridge, decode_ridge, build_ridge)
+opt_results['Ridge_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'Ridge', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb}
+print(f'Ridge GA         → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── Lasso GA ─────────────────────────────────────────────────────────────────
+bounds_lasso = [(1e-3, 1e2)]
+def decode_lasso(ind): return {'alpha': float(np.clip(ind[0], 1e-3, 1e2))}
+def build_lasso(p): return Pipeline([('scaler', StandardScaler()), ('model', Lasso(**p, random_state=SEED))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb = run_ga('Lasso', 1, bounds_lasso, decode_lasso, build_lasso)
+opt_results['Lasso_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'Lasso', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb}
+print(f'Lasso GA         → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── KNN GA ────────────────────────────────────────────────────────────────────
+bounds_knn = [(2, 20), (0, 1)]  # n_neighbors, weights(0=uniform,1=distance)
+def decode_knn(ind): return {'n_neighbors': max(2, int(ind[0])), 'weights': 'uniform' if ind[1] < 0.5 else 'distance'}
+def build_knn(p): return Pipeline([('scaler', StandardScaler()), ('model', KNeighborsRegressor(**p))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb = run_ga('KNN', 2, bounds_knn, decode_knn, build_knn)
+opt_results['KNN_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'KNN', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb}
+print(f'KNN GA           → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── DecisionTree GA ───────────────────────────────────────────────────────────
+bounds_dt = [(1, 12), (2, 15), (1, 8)]
+def decode_dt(ind): return {'max_depth': max(1, int(ind[0])), 'min_samples_split': max(2, int(ind[1])), 'min_samples_leaf': max(1, int(ind[2]))}
+def build_dt(p): return Pipeline([('scaler', StandardScaler()), ('model', DecisionTreeRegressor(**p, random_state=SEED))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb = run_ga('DecTree', 3, bounds_dt, decode_dt, build_dt)
+opt_results['DecTree_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'DecTree', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb}
+print(f'DecTree GA       → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── RandomForest GA ───────────────────────────────────────────────────────────
+bounds_rf = [(50, 400), (1, 12), (2, 12), (1, 8)]
+def decode_rf(ind): return {'n_estimators': max(10, int(ind[0])), 'max_depth': max(1, int(ind[1])),
+    'min_samples_split': max(2, int(ind[2])), 'min_samples_leaf': max(1, int(ind[3]))}
+def build_rf(p): return Pipeline([('scaler', StandardScaler()), ('model', RandomForestRegressor(**p, random_state=SEED, n_jobs=1))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb_rf = run_ga('RF', 4, bounds_rf, decode_rf, build_rf)
+opt_results['RF_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'RandomForest', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb_rf}
+print(f'RandomForest GA  → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── XGBoost GA ────────────────────────────────────────────────────────────────
+bounds_xgb = [(50, 400), (2, 8), (0.01, 0.3), (0.5, 1.0), (1e-4, 1.0)]
+def decode_xgb(ind): return {
+    'n_estimators': max(10, int(ind[0])), 'max_depth': max(1, int(ind[1])),
+    'learning_rate': float(np.clip(ind[2], 0.001, 0.5)), 'subsample': float(np.clip(ind[3], 0.4, 1.0)),
+    'reg_alpha': float(np.clip(ind[4], 1e-6, 2.0))}
+def build_xgb(p): return Pipeline([('scaler', StandardScaler()), ('model', XGBRegressor(**p, random_state=SEED, verbosity=0, n_jobs=1))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb_xgb = run_ga('XGB', 5, bounds_xgb, decode_xgb, build_xgb)
+opt_results['XGBoost_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'XGBoost', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb_xgb}
+print(f'XGBoost GA       → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── SVR GA ────────────────────────────────────────────────────────────────────
+bounds_svr = [(0.01, 100), (0.001, 1.0)]
+def decode_svr(ind): return {'C': float(np.clip(ind[0], 0.01, 100)), 'epsilon': float(np.clip(ind[1], 0.001, 1.0)), 'kernel': 'rbf'}
+def build_svr(p): return Pipeline([('scaler', StandardScaler()), ('model', SVR(**p))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb_svr = run_ga('SVR', 2, bounds_svr, decode_svr, build_svr)
+opt_results['SVR_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'SVR', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb_svr}
+print(f'SVR GA           → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+# ── Kernel Ridge ARIMA GA ────────────────────────────────────────────────────────────────────
+bounds_krr = [
+    (1e-3, 1e3),   # alpha
+    (0, 2.9999),   # kernel index
+    (1e-4, 1e1),   # gamma
+    (2, 4.9999)    # degree
+]
+def decode_krr(ind):
+    kernels = ['rbf', 'laplacian', 'poly']
+
+    alpha = float(np.clip(ind[0], 1e-3, 1e3))
+    kernel = kernels[int(np.clip(np.floor(ind[1]), 0, len(kernels) - 1))]
+    gamma = float(np.clip(ind[2], 1e-4, 1e1))
+    degree = int(np.clip(np.round(ind[3]), 2, 5))
+
+    params = {
+        'alpha': alpha,
+        'kernel': kernel,
+        'gamma': gamma
+    }
+
+    if kernel == 'poly':
+        params['degree'] = degree
+
+    return params
+def build_krr(p):return Pipeline([('scaler', StandardScaler()),('model', KernelRidge(**p))])
+bp, cv_r, tr, tm, tr2, te, yp, ep, lb = run_ga('KernelRidge_ARIMAX', 4, bounds_krr, decode_krr, build_krr)
+opt_results['KernelRidge_ARIMAX_Genetic'] = {'method': 'Genetic Algorithm', 'model': 'KernelRidge_ARIMAX', 'best_params': bp,
+    'best_cv_rmse': cv_r, 'test_rmse': tr, 'test_mae': tm, 'test_r2': tr2,
+    'time_s': te, 'n_evals': POP_SIZE*N_GEN, 'y_pred': yp, 'estimator': ep, 'logbook': lb}
+print(f'Kernel Ridge ARIMA GA → CV RMSE={cv_r:.4f}  Test RMSE={tr:.4f}  t={te:.2f}s  Params: {bp}')
+
+```
+
+### 6.5 Comparación global de métodos de optimización
+
+```{python}
+#| colab: {base_uri: https://localhost:8080/, height: 744}
+# ── 6.5 Tabla comparativa global — CRITERIO DUAL: RMSE + Tiempo ─────────────
+rows = []
+for key, v in opt_results.items():
+    rows.append({
+        'Clave':        key,
+        'Método':       v['method'],
+        'Modelo':       v['model'],
+        'CV RMSE':      round(v['best_cv_rmse'], 4),
+        'Test RMSE':    round(v['test_rmse'], 4),
+        'Test MAE':     round(v['test_mae'], 4),
+        'Test R²':      round(v['test_r2'], 4),
+        'Evaluaciones': v['n_evals'],
+        'Tiempo (s)':   round(v['time_s'], 2),
+    })
+df_opt = pd.DataFrame(rows).sort_values('Test RMSE').reset_index(drop=True)
+print('Tabla 2: Comparación Global de Métodos de Optimización — TODOS los modelos')
+
+# ── Determinación de la MEJOR COMBINACIÓN (criterio dual) ────────────────────
+# Paso 1: encontrar el modelo con menor Test RMSE global
+best_rmse_val = df_opt['Test RMSE'].min()
+best_rmse_row = df_opt[df_opt['Test RMSE'] == best_rmse_val].iloc[0]
+best_model_name = best_rmse_row['Modelo']
+
+# Paso 2: entre todos los métodos que optimizaron ESE modelo, el más rápido
+same_model = df_opt[df_opt['Modelo'] == best_model_name].copy()
+best_combo = same_model.sort_values('Tiempo (s)').iloc[0]
+
+print(f'\n{"="*65}')
+print(f'  MEJOR COMBINACIÓN MODELO + MÉTODO DE OPTIMIZACIÓN')
+print(f'{"="*65}')
+print(f'  Modelo              : {best_combo["Modelo"]}')
+print(f'  Método              : {best_combo["Método"]}')
+print(f'  Test RMSE           : {best_combo["Test RMSE"]:.4f}  (menor = mejor predicción)')
+print(f'  Tiempo búsqueda     : {best_combo["Tiempo (s)"]:.2f}s  (menor = más eficiente)')
+print(f'  N° evaluaciones     : {best_combo["Evaluaciones"]}')
+print(f'  Clave resultado     : {best_combo["Clave"]}')
+print(f'\n  Ranking por Test RMSE (top 5):')
+print(df_opt[['Clave','Test RMSE','Tiempo (s)']].head(5).to_string(index=False))
+
+# ── Visualización heatmap RMSE × Método ──────────────────────────────────────
+pivot_rmse = df_opt.pivot_table(values='Test RMSE', index='Modelo', columns='Método', aggfunc='min')
+pivot_time = df_opt.pivot_table(values='Tiempo (s)', index='Modelo', columns='Método', aggfunc='min')
+pivot_r2 = df_opt.pivot_table(values='Test R²', index='Modelo', columns='Método', aggfunc='min')
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+import matplotlib.colors as mcolors
+
+for ax, pivot, title, fmt, cmap in zip(axes,[pivot_rmse, pivot_time,pivot_r2],
+    ['Test RMSE por Modelo × Método (↓ mejor)', 'Tiempo (s) por Modelo × Método (↓ mejor)','Test R² por modelo × Método (↑ mejor)'],
+    ['.4f', '.2f','.4f'],
+    ['RdYlGn_r', 'RdYlGn_r','RdYlGn']):
+    sns.heatmap(pivot, annot=True, fmt=fmt, cmap=cmap, ax=ax,
+                linewidths=0.5, cbar_kws={'shrink': 0.8})
+    ax.set_title(title, fontweight='bold')
+    ax.tick_params(axis='x', rotation=25)
+    ax.tick_params(axis='y', rotation=0)
+
+plt.suptitle('Matriz de Comparación: Modelo × Método de Optimización', fontweight='bold', fontsize=13)
+plt.tight_layout(); plt.show()
+```
+
+Este resumen de los resultados de los modelos más los métodos de búsqueda de hiperparámetros nos permite hacer un vistazo rápido a cuales son las mejores combinaciones entre un bajo `RMSE` y bajo tiempo de procesamiento, se puede ver como mmodelos como `KernelRidge_ARIMAX`, `Lasso` y `SVR` (exepto en búsqueda por Optuna) tienen bajos valores de `RMSE` e incluso poco tiempo de procesamiento, destacando sobretodo el modelo `KernelRidge_ARIMAX`. 
+
+
+## 7. Optimización Computacional <a id='7'></a>
+
+Se comparan versiones estándar vs. computacionalmente optimizadas de KNN, Ridge, Lasso y XGBoost. En KNN se incluyen los métodos `brute`, `kd_tree`, `ball_tree` y `FAISS` (cuando la librería está disponible).
+
+```{python}
+
+# ── 7.1 KNN: comparación de algoritmos de búsqueda ───────────────────────────
+knn_algorithms = ['brute', 'kd_tree', 'ball_tree']
+knn_comp_results = {}
+
+best_knn_k = opt_results.get('KNN_GS', {}).get('best_params', {}).get('model__n_neighbors', 5)
+
+for algo in knn_algorithms:
+    pipe = Pipeline([
+        ('scaler', StandardScaler()),
+        ('model', KNeighborsRegressor(n_neighbors=int(best_knn_k), algorithm=algo))
+    ])
+    t = timeit.timeit(lambda: pipe.fit(X_train, y_train), number=20) / 20
+    pipe.fit(X_train, y_train)
+    y_pred_k = pipe.predict(X_test)
+    rmse_k = np.sqrt(mean_squared_error(y_test, y_pred_k))
+    knn_comp_results[algo] = {'rmse': rmse_k, 'fit_time_s': t}
+
+try:
+    import faiss
+
+    Xtr = StandardScaler().fit_transform(X_train)
+    Xte = StandardScaler().fit_transform(X_test)
+
+    d = Xtr.shape[1]
+    index = faiss.IndexFlatL2(d)
+
+    t0 = time.time()
+    index.add(Xtr.astype('float32'))
+    _, I = index.search(Xte.astype('float32'), int(best_knn_k))
+    fit_time = time.time() - t0
+
+    y_train_np = np.asarray(y_train)
+    y_pred_faiss = np.array([y_train_np[idx].mean() for idx in I])
+
+    rmse_faiss = np.sqrt(mean_squared_error(y_test, y_pred_faiss))
+    knn_comp_results['faiss'] = {'rmse': rmse_faiss, 'fit_time_s': fit_time}
+
+except Exception as e:
+    print(f'  KNN (FAISS): no disponible ({e})')
+
+# ── 7.2 Ridge/Lasso: comparación de solvers ──────────────────────────────────
+ridge_results = []
+lasso_results = []
+
+best_alpha_ridge = 1.0
+best_alpha_lasso = 0.1
+
+for k, v in opt_results.items():
+    if 'Ridge' in k and 'best_params' in v:
+        best_alpha_ridge = v['best_params'].get('model__alpha', best_alpha_ridge)
+        break
+
+for k, v in opt_results.items():
+    if 'Lasso' in k and 'best_params' in v:
+        best_alpha_lasso = v['best_params'].get('model__alpha', best_alpha_lasso)
+        break
+
+for solver in ['auto','saga']:
+    try:
+        pipe = Pipeline([
+            ('scaler', StandardScaler()),
+            ('model', Ridge(alpha=float(best_alpha_ridge), solver=solver))
+        ])
+        t = timeit.timeit(lambda: pipe.fit(X_train, y_train), number=20) / 20
+        pipe.fit(X_train, y_train)
+        y_pred = pipe.predict(X_test)
+        ridge_results.append({
+            'Variante': (solver if solver == 'saga' else solver + '/estandar'),
+            'RMSE': np.sqrt(mean_squared_error(y_test, y_pred)),
+            'Tiempo (ms)': t * 1000
+        })
+    except:
+        pass
+
+for selection in ['cyclic', 'random']:
+    pipe = Pipeline([
+        ('scaler', StandardScaler()),
+        ('model', Lasso(alpha=float(best_alpha_lasso), selection=selection, max_iter=10000))
+    ])
+    t = timeit.timeit(lambda: pipe.fit(X_train, y_train), number=20) / 20
+    pipe.fit(X_train, y_train)
+    y_pred = pipe.predict(X_test)
+    lasso_results.append({
+        'Variante': (selection if selection == 'random' else selection + '/estántar'),
+        'RMSE': np.sqrt(mean_squared_error(y_test, y_pred)),
+        'Tiempo (ms)': t * 1000
+    })
+
+# ── 7.3 XGBoost: tree_method ─────────────────────────────────────────────────
+xgb_results = []
+
+for tm in ['auto', 'hist']:
+    pipe = Pipeline([
+        ('scaler', StandardScaler()),
+        ('model', XGBRegressor(
+            tree_method=tm,
+            n_estimators=100,
+            random_state=SEED,
+            verbosity=0,
+            n_jobs=1
+        ))
+    ])
+    t = timeit.timeit(lambda: pipe.fit(X_train, y_train), number=5) / 5
+    pipe.fit(X_train, y_train)
+    y_pred = pipe.predict(X_test)
+    xgb_results.append({
+        'Variante': (tm + '/estántar' if tm == 'auto' else tm ),
+        'RMSE': np.sqrt(mean_squared_error(y_test, y_pred)),
+        'Tiempo (ms)': t * 1000
+    })
+```
+
+```{python}
+
+# ── 7.4 Tabla comparativa: estándar vs optimizado ────────────────────────────
+comp_knn = []
+
+for variant, vals in knn_comp_results.items():
+    comp_knn.append({
+        'Variante': (variant+'/estándar' if variant == 'brute' else variant),
+        'RMSE': vals['rmse'],
+        'Tiempo (ms)': vals['fit_time_s'] * 1000
+    })
+
+df_knn = pd.DataFrame(comp_knn).round(4)
+
+def plot_tradeoff(df_plot, title):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for _, row in df_plot.iterrows():
+        ax.scatter(row['Tiempo (ms)'], row['RMSE'], s=100, zorder=5)
+        ax.annotate(
+            str(row['Variante']),
+            (row['Tiempo (ms)'], row['RMSE']),
+            textcoords='offset points',
+            xytext=(5, 3),
+            fontsize=9
+        )
+    ax.set_xlabel('Tiempo de ajuste (ms)')
+    ax.set_ylabel('Test RMSE')
+    ax.set_title(title, fontweight='bold')
+    ax.grid(alpha=0.4)
+    plt.tight_layout()
+    plt.show()
+
+plot_tradeoff(df_knn, 'Trade-off: Precisión vs Velocidad — KNN')
+
+if ridge_results:
+    df_ridge = pd.DataFrame(ridge_results).round(4)
+    plot_tradeoff(df_ridge, 'Trade-off: Precisión vs Velocidad — Ridge')
+
+if lasso_results:
+    df_lasso = pd.DataFrame(lasso_results).round(4)
+    plot_tradeoff(df_lasso, 'Trade-off: Precisión vs Velocidad — Lasso')
+
+if xgb_results:
+    df_xgb = pd.DataFrame(xgb_results).round(4)
+    plot_tradeoff(df_xgb, 'Trade-off: Precisión vs Velocidad — XGBoost')
+```
+
+```{python}
+print("Tablas con los errores y tiempo de computo de los modelos estándares comparados con sus verciones optimizadas")
+print('='*82)
+print(df_knn)
+print('='*82)
+print(df_ridge)
+print('='*82)
+print(df_lasso)
+print('='*82)
+print(df_xgb)
+```
+
+Se puede ver como el `RMSE` practicamente no cambia entre los diferentes modelos, o incluso empeora en el caso del método FAISS de  KNN, e incluso el tiempo aumenta, este comportamiento en el que los otros métodos de los modelos no mejoran los tiempo quizá se deba al escazo tamaño del dataset.
+
+
+## 8. Evaluación Rigurosa: Métricas y Análisis de Residuos <a id='9'></a>
+
+```{python}
+# ── 8.1 Selección de mejores modelos para evaluación final ───────────────────
+# Se seleccionan los 3 mejores modelos por Test RMSE del proceso de optimización
+
+df_opt_sorted = df_opt.sort_values('Test RMSE').reset_index(drop=True)
+top3_keys = []
+for _, row in df_opt_sorted.iterrows():
+    key = f"{row['Modelo']}_{row['Método'].split()[0]}"
+    for k in opt_results:
+        if opt_results[k]['model'] == row['Modelo'] and opt_results[k]['method'] == row['Método']:
+            if k not in top3_keys:
+                top3_keys.append(k)
+                break
+    if len(top3_keys) == 3:
+        break
+
+print('Top 3 modelos seleccionados para evaluación profunda:')
+for i, k in enumerate(top3_keys, 1):
+    print(f'  {i}. {k} → Test RMSE = {opt_results[k]["test_rmse"]:.4f}')
+```
+
+```{python}
+# ── 8.2 Visualización Real vs Predicho ───────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+
+# Serie temporal
+axes[0].plot(years_train, y_train, color='steelblue', lw=2, label='Entrenamiento')
+axes[0].plot(years_test,  y_test,  color='black', lw=2, marker='o', ms=5, label='Real (test)')
+palette = ['red', 'darkorange', 'seagreen']
+for k, color in zip(top3_keys, palette):
+    axes[0].plot(years_test, opt_results[k]['y_pred'], ls='--', color=color, lw=1.8,
+                 marker='s', ms=4, label=k)
+axes[0].axvline(years_test[0], color='gray', ls=':', lw=1.5)
+axes[0].set_title('Real vs Predicho — Conjunto de Prueba', fontweight='bold')
+axes[0].set_xlabel('Año'); axes[0].set_ylabel('Tasa de fertilidad adolescente')
+axes[0].legend(fontsize=8); axes[0].grid(alpha=0.4)
+
+# Scatter
+for k, color in zip(top3_keys, palette):
+    axes[1].scatter(y_test, opt_results[k]['y_pred'], color=color, s=60, label=k, zorder=5)
+lim = [min(y_test) - 1, max(y_test) + 1]
+axes[1].plot(lim, lim, 'k--', lw=1.5, label='Predicción perfecta')
+axes[1].set_title('Scatter: Real vs Predicho', fontweight='bold')
+axes[1].set_xlabel('Real'); axes[1].set_ylabel('Predicho')
+axes[1].legend(fontsize=8); axes[1].grid(alpha=0.4)
+
+plt.suptitle('Evaluación Visual — Top 3 Modelos', fontweight='bold')
+plt.tight_layout(); plt.show()
+```
+
+Los tres mejores modelos que se seleccionaron tienen un comportamiento muy perecido entre sí, ya que siguen muy de cerca la forma de los datos de test reales pero mantienen una cierta distancia por encima de este mismo.
+
+```{python}
+# ── 8.4 Análisis completo de residuos ────────────────────────────────────────
+# Se realiza sobre el mejor modelo
+best_key = top3_keys[0]
+best_estimator = opt_results[best_key]['estimator']
+y_pred_best = opt_results[best_key]['y_pred']
+residuals = y_test - y_pred_best
+
+print(f'Análisis de residuos para: {best_key}')
+print(f'  Media residuos: {residuals.mean():.4f}')
+print(f'  Std residuos  : {residuals.std():.4f}')
+
+fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+
+# 1. Residuos en el tiempo
+axes[0,0].bar(years_test, residuals,
+              color=['salmon' if r > 0 else 'steelblue' for r in residuals], alpha=0.8)
+axes[0,0].axhline(0, color='black', lw=1)
+axes[0,0].axhline(residuals.mean(), color='red', ls='--', label=f'Media={residuals.mean():.3f}')
+axes[0,0].set_title('Residuos en el tiempo'); axes[0,0].legend()
+
+# 2. Residuos vs valores ajustados (heterocedasticidad)
+axes[0,1].scatter(y_pred_best, residuals, color='steelblue', s=50)
+axes[0,1].axhline(0, color='red', ls='--')
+axes[0,1].set_xlabel('Valores ajustados'); axes[0,1].set_ylabel('Residuos')
+axes[0,1].set_title('Residuos vs Ajustados (Homocedasticidad)')
+
+# 3. Q-Q Plot
+stats.probplot(residuals, dist='norm', plot=axes[0,2])
+axes[0,2].set_title('Q-Q Plot de Residuos')
+
+# 4. Histograma
+sns.histplot(residuals, kde=True, ax=axes[1,0], color='steelblue', bins=8)
+axes[1,0].axvline(residuals.mean(), color='red', ls='--', label=f'Media={residuals.mean():.3f}')
+axes[1,0].set_title('Distribución de Residuos'); axes[1,0].legend()
+
+# 5. ACF de residuos
+plot_acf(residuals, lags=min(8, len(residuals)//2 - 1), ax=axes[1,1],
+         alpha=0.05, color='steelblue')
+axes[1,1].set_title('ACF de Residuos (Independencia serial)')
+
+# 6. Residuos cuadráticos vs ajustados (escala-localización)
+axes[1,2].scatter(y_pred_best, np.sqrt(np.abs(residuals)), color='seagreen', s=50)
+axes[1,2].set_xlabel('Valores ajustados')
+axes[1,2].set_ylabel('√|Residuos|')
+axes[1,2].set_title('Escala-Localización')
+
+plt.suptitle(f'Análisis Completo de Residuos — {best_key}', fontweight='bold', fontsize=13)
+plt.tight_layout(); plt.show()
+```
+
+### Conclusión del análisis de residuos
+
+El modelo **Kernel Ridge ARIMAX optimizado mediante Random Search** presenta residuos con media negativa, lo que indica una ligera tendencia a sobreestimar los valores reales. Aunque la mayoría de los residuos se distribuyen de manera relativamente aleatoria y no se observa autocorrelación significativa, el Q-Q plot evidencia desviaciones respecto a la normalidad y la presencia de algunos valores atípicos. En conjunto, los resultados sugieren que el modelo cumple razonablemente con los supuestos de independencia y homocedasticidad, aunque persisten pequeñas desviaciones que podrían afectar marginalmente la calidad del ajuste.
+
+```{python}
+# ── 8.5 Tests estadísticos sobre residuos ────────────────────────────────────
+print(f'TESTS ESTADÍSTICOS SOBRE RESIDUOS — {best_key}')
+print('=' * 55)
+
+# a) Normalidad (Shapiro-Wilk)
+stat_sw, p_sw = shapiro(residuals)
+print(f'n[1] Shapiro-Wilk (normalidad)')
+print(f'    W={stat_sw:.4f}, p={p_sw:.4f}')
+print(f'    → Residuos {"SÍ" if p_sw > 0.05 else "NO"} siguen dist. normal (α=0.05)')
+
+# b) Homocedasticidad — Test de White
+# Requiere al menos dos predictores; usamos y_pred y y_pred^2
+X_white = sm.add_constant(np.column_stack([y_pred_best, y_pred_best**2]))
+try:
+    white_stat, white_p, _, _ = het_white(residuals, X_white)
+    print(f'n[2] Test de White (homocedasticidad)')
+    print(f'    Estadístico={white_stat:.4f}, p={white_p:.4f}')
+    print(f'    → {"Homocedasticidad" if white_p > 0.05 else "Heterocedasticidad"} (α=0.05)')
+except Exception as e:
+    print(f'n[2] Test de White: no aplicable ({e})')
+
+# c) Independencia — Test de Ljung-Box
+lb_result = acorr_ljungbox(residuals, lags=[min(5, len(residuals)-2)], return_df=True)
+lb_stat = lb_result['lb_stat'].values[0]
+lb_p    = lb_result['lb_pvalue'].values[0]
+print(f'n[3] Test de Ljung-Box (independencia serial)')
+print(f'    Q={lb_stat:.4f}, p={lb_p:.4f}')
+print(f'    → Residuos {"independientes" if lb_p > 0.05 else "NO independientes (autocorrelación)"} (α=0.05)')
+
+# d) Test BDS (no-linealidad / independencia)
+
+    
+bds_stat, bds_p = bds(residuals, max_dim=2)
+print('\n[4] Test BDS (independencia de residuos)')
+print(f'    Estadístico={bds_stat:.4f}, p={bds_p:.4f}')
+print(f'    → {"Independientes" if bds_p > 0.05 else "Estructura de dependencia detectada"} (α=0.05)')
+
+
+print('nInterpretación global:')
+print('  El análisis de residuos permite validar los supuestos del modelo.')
+print('  Con n=10 observaciones de test, los tests tienen poca potencia estadística.')
+```
+
+### Conclusión de los tests estadísticos sobre los residuos
+
+Los resultados muestran que los residuos del modelo **Kernel Ridge ARIMAX optimizado mediante Random Search** cumplen con los supuestos de homocedasticidad e independencia lineal, ya que los tests de White y Ljung-Box no detectan heterocedasticidad ni autocorrelación significativa. Sin embargo, el test de Shapiro-Wilk indica que los residuos no siguen una distribución normal, y el test BDS detecta estructura de dependencia no lineal, lo que sugiere que aún existen patrones no capturados completamente por el modelo. Debido al reducido tamaño del conjunto de prueba (10 observaciones), tienen poca potencia estadística.
+
+
+## 9. Comparación Estadística entre Modelos <a id='10'></a>
+
+```{python}
+# ── 9.1 Test de Diebold-Mariano ─────────────────────────────────────────────
+# Compara la precisión predictiva entre modelos de regresión
+# H₀: Los dos modelos tienen la misma pérdida esperada
+from dieboldmariano import dm_test
+
+
+print('  ' + '-' * 82)
+
+dm_results = []
+for i in range(len(df_opt['Clave'].to_numpy())):
+    for j in range( len(df_opt['Clave'].to_numpy())):
+        if i == j:
+            continue
+        mA = df_opt['Clave'].to_numpy()[i]; mB = df_opt['Clave'].to_numpy()[j]
+        try:
+         dm_stat, p_val = dm_test(y_test, opt_results[mA]['y_pred'], opt_results[mB]['y_pred'])
+        except Exception as e:
+            pass
+        sig = 'Diferencia significativa' if p_val < 0.05 else 'Sin diferencia sig.'
+        dm_results.append({'A': mA, 'B': mB, 'DM': dm_stat, 'p': p_val,'¿Son diferentes?' : sig})
+
+print('Nota: Si DM > 0 y p-valor < 0.05 entonces el modelo B es mejor')
+print('Nota: Si DM < 0 y p-valor < 0.05 entonces el modelo A es mejor')
+print('Nota: Si p-valor ≥ 0.05 entonces el desempeño de ambos modelos es similar.')
+print('  ' + '-' * 82)
+df_results = pd.DataFrame(dm_results).sort_values(by='DM')
+df_results.head()
+```
+
+```{python}
+# Buscamos el modelo en la posición A que tuviese más Diferencias de Pérdidas negativas, porque esto quiere decir que es mejor el modelo A que el B
+best_DM = 0
+
+for model in df_opt['Clave'].to_numpy():
+    DM_count = len(df_results[df_results['A'] == model].query("DM < 0"))
+    if DM_count > best_DM:
+        best_DM = DM_count
+        best_model_DM = model
+
+print(f'El modelo con más DM\'s negativos es {best_model_DM}, con un total de {best_DM}')
+```
+
+## Mejor modelo
+
+Ya que hay 32 modelos en total, y el modelo `KernelRidge_ARIMAX_RS` consiguió un DM negativo en todas sus comparaciones (en total 31), entonces podemos concluir que este es el mejor modelo, ahora podemos buscar en los p-valores a ver si encontramos modelos que tengan un comportamiento similar
+
+```{python}
+df_results[df_results['A'] == 'KernelRidge_ARIMAX_RS'].query("p >= 0.05")
+```
+
+Con un p-valor de 0.66 podemos concluir que los modelos KernelRidge_ARIMAX_RS y KernelRidge_ARIMAX_GS son estadisticamente igual de presisos para predecir.
+
+## Bootstrap
+Ahora vamos a crear intervalos de confianza para las métricas de los modelos
+
+```{python}
+# ── 9.2 Bootstrap — IC 95% para métricas ────────────────────────────────────
+def bootstrap_ci(y_true, y_pred, metric_fn, n_boot=2000, ci=0.95, seed=42):
+    """IC por bootstrap no paramétrico para cualquier métrica de regresión."""
+    rng = np.random.default_rng(seed)
+    n   = len(y_true)
+    boot_stats = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        boot_stats.append(metric_fn(y_true[idx], y_pred[idx]))
+    alpha = (1 - ci) / 2
+    return np.percentile(boot_stats, [alpha*100, (1-alpha)*100])
+
+def rmse_fn(y_true, y_pred):  return np.sqrt(mean_squared_error(y_true, y_pred))
+def mae_fn(y_true, y_pred):   return mean_absolute_error(y_true, y_pred)
+def r2_fn(y_true, y_pred):    return r2_score(y_true, y_pred)
+
+print('Tabla 6: Intervalos de Confianza (Bootstrap 95%, 2000 muestras)')
+print('  ' + '-' * 70)
+
+bootstrap_rows = []
+for k in df_opt['Clave'].to_numpy():
+    yp = opt_results[k]['y_pred']
+    for mname, mfn in [('RMSE', rmse_fn), ('MAE', mae_fn), ('R²', r2_fn)]:
+        point = mfn(y_test, yp)
+        ci_lo, ci_hi = bootstrap_ci(y_test, yp, mfn)
+        bootstrap_rows.append({'Modelo': k, 'Métrica': mname,
+                                'Est.': point, 'IC_lo': ci_lo, 'IC_hi': ci_hi})
+
+df_bootstrap = pd.DataFrame(bootstrap_rows)
+df_bootstrap.head()
+```
+
+```{python}
+# ── 9.3 Visualización de ICs con Bootstrap ───────────────────────────────────
+
+def plot_Bootstrap(df_plot, title):
+    for i in range(2):
+        fig, ax = plt.subplots(figsize=(18, 5))
+        sub = (df_plot.iloc[:16] if i == 0 else df_plot.iloc[16:])
+        models_plot = sub['Modelo'].values
+        ests  = sub['Est.'].values
+        lo    = sub['IC_lo'].values
+        hi    = sub['IC_hi'].values
+        errs  = np.array([ests - lo, hi - ests])
+
+        ax.errorbar(range(len(models_plot)), ests, yerr=errs, fmt='o',
+                    capsize=5, capthick=2, elinewidth=2, markersize=8,
+                    color='steelblue')
+        ax.set_xticks(range(len(models_plot)))
+        ax.set_xticklabels([m for m in models_plot], fontsize=8, rotation=15)
+        ax.set_title(title, fontweight='bold')
+        ax.grid(alpha=0.4)
+        plt.tight_layout()
+        plt.show()
+    
+plot_Bootstrap(df_bootstrap[df_bootstrap['Métrica'] == 'RMSE'], 'RMSE (↓ mejor)')
+plot_Bootstrap(df_bootstrap[df_bootstrap['Métrica'] == 'MAE'], 'MAE (↓ mejor)')
+plot_Bootstrap(df_bootstrap[df_bootstrap['Métrica'] == 'R²'], 'R²  (↑ mejor)')
+
+```
+
+En las gráficas enteriores (agrupadas en grupos de 16 para comodidad del lector) podemos observar como en todas las métricas el modelo `KernelRidge_ARIMAX_RS` es el mejor e incluso tiene un menor intervalo de confianza, esto es una señal de lo estable que es en comparación con el resto de modelos.
+
+
+## 10. Análisis de Importancia con LIME (XGBoost) <a id='11'></a>
+
+LIME (Local Interpretable Model-agnostic Explanations) explica predicciones individuales ajustando modelos lineales localmente alrededor de cada instancia. Es agnóstico al modelo, lo que lo hace apropiado para XGBoost.
+
+```{python}
+# ── 10.1 LIME para XGBoost ────────────────────────────────────────────────────
+# Identificar el mejor modelo XGBoost optimizado
+xgb_key = None
+for k in top3_keys:
+    if 'XGBoost' in k or 'xgb' in k.lower():
+        xgb_key = k; break
+if xgb_key is None:
+    # Buscar en todos los resultados de optimización
+    for k, v in opt_results.items():
+        if 'XGBoost' in v['model']:
+            xgb_key = k; break
+
+if xgb_key:
+    best_xgb_estimator = opt_results[xgb_key]['estimator']
+    # Predictor de la etapa modelo dentro del pipeline
+    xgb_predict_fn = lambda x: best_xgb_estimator.predict(x)
+
+    explainer = lime.lime_tabular.LimeTabularExplainer(
+        training_data=X_train,
+        feature_names=FEATURE_COLS,
+        mode='regression',
+        random_state=SEED
+    )
+
+    # Explicar predicciones del conjunto de prueba
+    n_explain = min(4, len(X_test))
+    fig, axes = plt.subplots(2, 2, figsize=(16, 10))
+    axes = axes.flatten()
+
+    all_importances = {feat: [] for feat in FEATURE_COLS}
+
+    for idx in range(n_explain):
+        exp = explainer.explain_instance(
+            X_test[idx], xgb_predict_fn, num_features=8
+        )
+        feat_imp = dict(exp.as_list())
+        feats = list(feat_imp.keys())
+        vals  = list(feat_imp.values())
+        colors_lime = ['steelblue' if v > 0 else 'salmon' for v in vals]
+
+        axes[idx].barh(feats, vals, color=colors_lime, alpha=0.85)
+        axes[idx].axvline(0, color='black', lw=0.8)
+        axes[idx].set_title(f'LIME — Año {years_test[idx]} | '
+                             f'Real={y_test[idx]:.2f}, Pred={opt_results[xgb_key]["y_pred"][idx]:.2f}',
+                             fontsize=9, fontweight='bold')
+        axes[idx].set_xlabel('Contribución LIME')
+        axes[idx].tick_params(axis='y', labelsize=8)
+
+    plt.suptitle(f'Explicabilidad Local con LIME — {xgb_key}', fontweight='bold', fontsize=13)
+    plt.tight_layout(); plt.show()
+
+    # ── Importancia global agregada (media |LIME|) ────────────────────────────
+    global_lime = {feat: [] for feat in FEATURE_COLS}
+    for idx in range(len(X_test)):
+        exp = explainer.explain_instance(X_test[idx], xgb_predict_fn, num_features=len(FEATURE_COLS))
+        for feat_label, val in exp.as_list():
+            for feat in FEATURE_COLS:
+                if feat in feat_label:
+                    global_lime[feat].append(abs(val))
+
+    lime_importance = {k: np.mean(v) if v else 0 for k, v in global_lime.items()}
+    lime_sorted = dict(sorted(lime_importance.items(), key=lambda x: x[1], reverse=True))
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.bar(list(lime_sorted.keys()), list(lime_sorted.values()),
+           color='steelblue', alpha=0.85)
+    ax.set_title('Importancia Global de Features (Media |LIME|)', fontweight='bold')
+    ax.set_xlabel('Feature'); ax.set_ylabel('Importancia LIME media')
+    ax.tick_params(axis='x', rotation=40)
+    plt.tight_layout(); plt.show()
+else:
+    print('No se encontró un modelo XGBoost optimizado para aplicar LIME.')
+```
+
+### Análisis de explicabilidad local y global con LIME para XGBoost_GS
+
+El análisis de explicabilidad realizado con LIME sobre el modelo **XGBoost optimizado mediante Grid Search (XGBoost_GS)** permite identificar las variables que más influyen en las predicciones de la tasa de fertilidad adolescente, tanto a nivel individual como global.
+
+#### Explicabilidad local
+
+En las explicaciones correspondientes a los años 2014, 2015, 2016 y 2017 se observa un patrón altamente consistente: la variable **`lag_1`** (valor de la tasa en el año inmediatamente anterior) es, con diferencia, el predictor más influyente. Su contribución es fuertemente negativa en todos los casos analizados, lo que indica que valores altos de la tasa en el periodo previo reducen la predicción actual del modelo en relación con el valor base estimado por LIME. Esto confirma que el modelo depende en gran medida de la persistencia temporal de la serie.
+
+La segunda variable con mayor impacto es **`dep_ratio_young`** (razón de dependencia juvenil), cuya contribución también es predominantemente negativa. Este resultado sugiere que mayores proporciones de población joven tienden a asociarse con ajustes descendentes en la predicción del modelo para las observaciones analizadas.
+
+Otras variables como **`rolling_std_3`**, **`maternal_mortality`**, **`rolling_mean_3`**, **`pop_growth`** y **`diff_1`** presentan contribuciones de menor magnitud, aunque ayudan a refinar la predicción en cada año. Algunas actúan aumentando ligeramente la predicción y otras reduciéndola, evidenciando relaciones no lineales captadas por XGBoost.
+
+#### Importancia global
+
+La gráfica de importancia global basada en la media del valor absoluto de las contribuciones LIME confirma que **`lag_1`** es la variable más relevante del modelo, con una importancia muy superior al resto de predictores. Su peso es varias veces mayor que el de la segunda variable más importante, lo que evidencia que el modelo fundamenta sus predicciones principalmente en la información histórica reciente.
+
+En un segundo nivel de relevancia aparecen **`dep_ratio_young`**, **`rolling_std_3`**, **`maternal_mortality`** y **`rolling_mean_3`**, variables que aportan información demográfica y de comportamiento temporal de la serie. El resto de variables, incluyendo otros rezagos (`lag_2`, `lag_3`, `lag_4`, `lag_5`), `year_centered`, `urban_pct` y `total_fertility`, presentan contribuciones marginales.
+
+#### Interpretación general
+
+En conjunto, los resultados indican que el modelo XGBoost_GS basa sus predicciones principalmente en la dinámica autoregresiva de la serie, utilizando el valor del año anterior como fuente principal de información. Las variables demográficas y los estadísticos móviles actúan como factores complementarios que ajustan la predicción, pero con una influencia considerablemente menor.
+
+Este comportamiento es coherente con la naturaleza del problema, ya que la tasa de fertilidad adolescente presenta una fuerte dependencia temporal. Además, la consistencia observada entre las explicaciones locales y la importancia global aporta evidencia de que el modelo es estable e interpretable, y que las variables identificadas como más importantes tienen una influencia sistemática sobre las predicciones.
+
+
+## 11. Proyección Final 2024–2033 <a id='12'></a>
+
+```{python}
+# ── 11.1 Proyección iterativa con el mejor modelo ────────────────────────────
+# Se usa el mejor modelo reentrenado sobre la serie completa.
+# Estrategia: predicción iterativa (1 paso adelante a la vez),
+# usando cada predicción anterior como nuevo lag para el siguiente paso.
+
+best_key_final = top3_keys[0]
+best_pipe_final = opt_results[best_key_final]['estimator']
+
+# Reentrenar sobre todos los datos disponibles (train + test)
+X_all = np.vstack([X_train, X_test])
+y_all = np.concatenate([y_train, y_test])
+best_pipe_final.fit(X_all, y_all)
+
+# Proyección iterativa
+HORIZON = 10  # 2024 – 2033
+future_years = np.arange(2024, 2024 + HORIZON)
+
+# Estado inicial: últimas observaciones de df_ml
+last_rows = df_ml.tail(5).copy().reset_index(drop=True)
+fert_series = list(df_ml['fert_rate'].values)
+feature_history = df_ml[FEATURE_COLS].values.tolist()
+
+predictions = []
+pred_series = list(y_all)
+
+for step in range(HORIZON):
+    # Construir feature vector para el próximo paso
+    n = len(pred_series)
+    lag_feats = [pred_series[n-k] for k in range(1, 6)]
+    roll3_vals = pred_series[-3:]
+    roll5_vals = pred_series[-5:]
+    rolling_mean_3 = np.mean(roll3_vals)
+    rolling_std_3  = np.std(roll3_vals)
+    rolling_mean_5 = np.mean(roll5_vals)
+    diff_1         = pred_series[-1] - pred_series[-2]
+    year_c         = (2024 + step) - year_mean
+
+    # Para covariables externas: extrapolación lineal de la tendencia
+    cov_vals = []
+    for cov_name in COVARIATES.values():
+        if cov_name in df_ml.columns:
+            last_vals = df_ml[cov_name].values[-5:]
+            trend = np.polyfit(range(len(last_vals)), last_vals, 1)
+            cov_vals.append(trend[0] * (5 + step) + trend[1])
+        else:
+            cov_vals.append(0.0)
+
+    x_new = np.array(cov_vals + lag_feats +
+                     [rolling_mean_3, rolling_std_3, rolling_mean_5,
+                      diff_1, year_c]).reshape(1, -1)
+
+    y_hat = best_pipe_final.predict(x_new)[0]
+    predictions.append(y_hat)
+    pred_series.append(y_hat)
+
+# IC via bootstrap sobre errores del test
+test_errors = y_test - y_pred_best
+error_std   = test_errors.std()
+z95 = 1.96
+ci_low  = np.array(predictions) - z95 * error_std * np.sqrt(np.arange(1, HORIZON+1))
+ci_high = np.array(predictions) + z95 * error_std * np.sqrt(np.arange(1, HORIZON+1))
+
+# Tabla de proyección
+df_forecast = pd.DataFrame({
+    'Año':           future_years,
+    'Predicción':    np.round(predictions, 3),
+    'IC 95% Inf':    np.round(ci_low, 3),
+    'IC 95% Sup':    np.round(ci_high, 3)
+})
+print(f'Proyección 2024–2033 — Modelo: {best_key_final}')
+print(df_forecast.to_string(index=False))
+```
+
+```{python}
+# ── 11.2 Visualización de la proyección ──────────────────────────────────────
+fig, ax = plt.subplots(figsize=(14, 6))
+
+# Histórico
+ax.plot(df_features['year'], df_features['fert_rate'],
+        color='steelblue', lw=2.5, label='Histórico (1960–2023)')
+
+# Proyección
+ax.plot(future_years, predictions, ls='--', color='darkorange',
+        marker='o', ms=5, lw=2.2, label=f'Proyección {best_key_final}')
+
+# Banda IC
+ax.fill_between(future_years, ci_low, ci_high,
+                alpha=0.2, color='darkorange', label='IC 95% (propagación de error)')
+
+ax.axvline(2023, color='gray', ls=':', lw=1.5, label='Inicio proyección')
+
+# Anotar valores proyectados
+for yr, pred in zip(future_years[::2], predictions[::2]):
+    ax.annotate(f'{pred:.1f}', xy=(yr, pred),
+                xytext=(0, 10), textcoords='offset points',
+                ha='center', fontsize=8, color='darkorange')
+
+ax.set_title('Fertilidad Adolescente en Colombia: Histórico y Proyección 2024–2033',
+             fontweight='bold', fontsize=13)
+ax.set_xlabel('Año'); ax.set_ylabel('Tasa (por 1.000 mujeres 15–19 años)')
+ax.legend(fontsize=9); ax.grid(alpha=0.4)
+plt.tight_layout(); plt.show()
+
+print(f'Estimación 2033: {predictions[-1]:.2f}')
+print(f'IC 95%: [{ci_low[-1]:.2f}, {ci_high[-1]:.2f}]')
+print(f'Reducción proyectada 2023→2033: {df_features["fert_rate"].iloc[-1] - predictions[-1]:.2f} puntos')
+```
+
+El modelo `KernelRidge_ARIMAX_RS` ubica los valores de la fertildad adolescente de los próximos años alrededor de los 67 puntos, específicamente con un intervalo de confianza del 95% [58.53, 76.15].
+
+
+## 12. Conclusiones <a id='13'></a>
+
+```{python}
+# ── Resumen ejecutivo ─────────────────────────────────────────────────────────
+best_final=df_opt.query("Clave == @best_key_final")
+print('═' * 65)
+print('  RESUMEN FINAL DEL PROYECTO')
+print('═' * 65)
+print(f'  Período analizado    : 1960–2023 ({len(df_features)} observaciones)')
+print(f'  Features construidas : {len(FEATURE_COLS)}')
+print(f'  Modelos evaluados    : {len(grid_configs)} benchmark + {len(opt_results)} optimizados')
+print(f'  MEJOR MODELO: {best_key_final}')
+
+print(f'    RMSE      : {best_final["Test RMSE"]}')
+print(f'    MAE       : {best_final["Test MAE"]}')
+print(f'    R²        : {best_final["Test R²"]}')
+print(f'  PROYECCIÓN 2033: {predictions[-1]:.2f} (IC 95%: [{ci_low[-1]:.2f}, {ci_high[-1]:.2f}])')
+```
+
+### Conclusiones Detalladas
+
+#### 1. Sobre el fenómeno estudiado
+La tasa de fertilidad adolescente en Colombia ha mostrado una tendencia secular decreciente desde 1960, con una reducción de más de 50 puntos. Los puntos de inflexión identificados coinciden con períodos de transformación en política pública de salud sexual y reproductiva. La tendencia reciente post-2010 es de descenso acelerado, posiblemente vinculada a mayor cobertura educativa y acceso a métodos anticonceptivos.
+
+#### 2. Sobre la prevención de data leakage
+En todas las etapas (CV, Grid Search, Random Search, Optuna, DEAP) el `StandardScaler` fue ajustado **únicamente** sobre los datos de entrenamiento de cada fold, garantizando estimaciones de error realistas y comparables entre métodos.
+
+#### 3. Sobre la comparación de métodos de optimización
+- **Grid Search**: exhaustivo pero costoso computacionalmente; apropiado para espacios pequeños.
+- **Random Search**: más eficiente en espacios continuos; explora mejor el espacio por igual número de evaluaciones (Bergstra & Bengio, 2012).
+- **Optimización Bayesiana (Optuna)**: demostró convergencia más rápida al bien óptimo al explotar el modelo probabilístico TPE. Especialmente útil para XGBoost con muchos hiperparámetros.
+- **Algoritmos Genéticos (DEAP)**: más costosos computacionalmente para el mismo número de evaluaciones, pero robustos ante óptimos locales y aptos para espacios de búsqueda no convexos.
+
+#### 4. Sobre la interpretabilidad (LIME)
+Los lag features (especialmente lag_1 y lag_2) emergen como los predictores más influyentes, coherente con la alta autocorrelación de la serie. Las variables socioeconómicas como urbanización y fecundidad total aportan información adicional pero secundaria.
+
+#### 5. Sobre la proyección
+Si la tendencia histórica continúa, se estima que la tasa llegará aproximadamente a **58–76** para 2033. Sin embargo, estos valores deben interpretarse con cautela: el intervalo de confianza se amplía progresivamente con el horizonte de predicción, y factores estructurales no capturados en el modelo (cambios de política, shocks externos) pueden alterar significativamente la trayectoria.
+
+#### 6. Limitaciones y trabajo futuro
+- El tamaño del conjunto de prueba (n=10) limita la potencia de los tests estadísticos.
+- Incorporar datos de otros países latinoamericanos podría mejorar la estimación mediante modelos panel.
+- Explorar modelos de espacio de estados (Kalman filter) o redes neuronales recurrentes (LSTM) como alternativa de mayor expresividad.
+

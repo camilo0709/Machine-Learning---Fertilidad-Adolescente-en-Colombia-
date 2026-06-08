@@ -1,0 +1,19 @@
+project:
+  type: book
+
+book:
+  title: "Predicción de la Tasa de Fertilidad Adolescente en Colombia"
+  author: "Camilo Mujica"
+
+  chapters:
+    - index.qmd
+    - fertilidad_adolescente_ml.qmd
+
+format:
+  html:
+    embed-resources: true
+    theme: cosmo
+    toc: true
+    code-fold: true
+execute:
+  freeze: auto
